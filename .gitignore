@@ -3,3 +3,4 @@
 APIDOCSRUST.md
 fix-rpath.sh
 storage/
+*.service
