@@ -1,0 +1,14 @@
+[package]
+name = "api-hmps"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# `default-rust` uses the pure-Rust flate2 backend (no C `libz-sys`) and no TLS,
+# so the crate builds against musl for a fully static binary with no external
+# C toolchain. We connect without TLS, so no TLS feature is needed.
+mysql = { version = "*", default-features = false, features = ["default-rust"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+bcrypt = "0.16"

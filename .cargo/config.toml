@@ -1,0 +1,2 @@
+[target.x86_64-unknown-linux-gnu]
+runner = "/home/hylmi/Hylmi/Pemrograman_Berorientasi_Objek/Rust/api-hmps/fix-rpath.sh"

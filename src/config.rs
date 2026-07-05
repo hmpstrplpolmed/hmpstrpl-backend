@@ -1,0 +1,152 @@
+//! Runtime configuration, loaded once from a `.env` file (with process-env
+//! overrides and sensible defaults). Values are read via the accessor functions
+//! below; call `config::init()` once at startup before using them.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Fixed protocol header names (not configuration — the values live in `.env`).
+pub const HEADER_USER_AUTHOR: &str = "x-user-author";
+pub const HEADER_KAMPUS_USER: &str = "x-kampus-user";
+
+/// Resolved configuration.
+pub struct Config {
+    pub database_url: String,
+    pub bind_addr: String,
+    pub api_base: String,
+    pub expect_user_author: String,
+    pub expect_kampus_user: String,
+    pub default_user_id: i64,
+    pub default_category_id: i64,
+    pub per_page: i64,
+    pub storage_dir: String,
+}
+
+static CFG: OnceLock<Config> = OnceLock::new();
+
+fn cfg() -> &'static Config {
+    CFG.get().expect("config not initialized; call config::init() first")
+}
+
+// ---- accessors --------------------------------------------------------------
+
+pub fn database_url() -> &'static str {
+    &cfg().database_url
+}
+pub fn bind_addr() -> &'static str {
+    &cfg().bind_addr
+}
+pub fn api_base() -> &'static str {
+    &cfg().api_base
+}
+pub fn expect_user_author() -> &'static str {
+    &cfg().expect_user_author
+}
+pub fn expect_kampus_user() -> &'static str {
+    &cfg().expect_kampus_user
+}
+pub fn default_user_id() -> i64 {
+    cfg().default_user_id
+}
+pub fn default_category_id() -> i64 {
+    cfg().default_category_id
+}
+pub fn per_page() -> i64 {
+    cfg().per_page
+}
+pub fn storage_dir() -> &'static str {
+    &cfg().storage_dir
+}
+
+// ---- loading ----------------------------------------------------------------
+
+/// Parse a `.env` file into a key→value map. Blank lines and `#` comments are
+/// skipped; surrounding quotes and an optional `export ` prefix are stripped.
+fn parse_env_file(path: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_string();
+            let mut val = v.trim();
+            // Strip matching surrounding quotes.
+            if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                val = &val[1..val.len() - 1];
+            }
+            map.insert(key, val.to_string());
+        }
+    }
+    map
+}
+
+/// Look up a key: process env wins, then `.env`, else `None`.
+fn lookup(env: &HashMap<String, String>, key: &str) -> Option<String> {
+    std::env::var(key).ok().or_else(|| env.get(key).cloned())
+}
+
+fn get_str(env: &HashMap<String, String>, key: &str, default: &str) -> String {
+    lookup(env, key).unwrap_or_else(|| default.to_string())
+}
+
+fn get_i64(env: &HashMap<String, String>, key: &str, default: i64) -> i64 {
+    lookup(env, key).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Percent-encode characters that would break a `mysql://` URL's userinfo.
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Load configuration from `.env` (+ process env) into the global slot.
+pub fn init() {
+    let env = parse_env_file(".env");
+
+    // Prefer an explicit DATABASE_URL; otherwise assemble from DB_* parts.
+    let database_url = lookup(&env, "DATABASE_URL").unwrap_or_else(|| {
+        let host = get_str(&env, "DB_HOST", "127.0.0.1");
+        let port = get_str(&env, "DB_PORT", "3306");
+        let db = get_str(&env, "DB_DATABASE", "db_hmpstrpl");
+        let user = get_str(&env, "DB_USERNAME", "root");
+        let pass = get_str(&env, "DB_PASSWORD", "");
+        format!(
+            "mysql://{}:{}@{}:{}/{}",
+            url_encode(&user),
+            url_encode(&pass),
+            host,
+            port,
+            db
+        )
+    });
+
+    let config = Config {
+        database_url,
+        bind_addr: get_str(&env, "BIND_ADDR", "127.0.0.1:5000"),
+        api_base: get_str(&env, "API_BASE", "/api/v1"),
+        expect_user_author: get_str(&env, "API_USER_AUTHOR", "Hylmi"),
+        expect_kampus_user: get_str(&env, "API_KAMPUS_USER", "Polmed"),
+        default_user_id: get_i64(&env, "DEFAULT_USER_ID", 1),
+        default_category_id: get_i64(&env, "DEFAULT_CATEGORY_ID", 1),
+        per_page: get_i64(&env, "PER_PAGE", 10),
+        storage_dir: get_str(&env, "STORAGE_DIR", "storage/app/public"),
+    };
+
+    let _ = CFG.set(config);
+}
