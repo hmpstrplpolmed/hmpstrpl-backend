@@ -110,6 +110,9 @@ pub fn dispatch(req: &Request) -> Response {
         };
     }
 
+    // Graduation check (public)
+    try_route!("GET", "/graduations/check", handlers::graduations::check);
+
     // ---------------- PUBLIC ----------------
     try_route!("GET", "/", handlers::web::home);
     try_route!("GET", "/posts", handlers::web::posts);
@@ -293,6 +296,13 @@ pub fn dispatch(req: &Request) -> Response {
         "/admin/contacts/{id}",
         handlers::misc::contacts_destroy
     );
+
+    // Graduations
+    try_route!("GET", "/admin/graduations", handlers::graduations::index);
+    try_route!("POST", "/admin/graduations", handlers::graduations::store);
+    try_route!("GET", "/admin/graduations/{id}", handlers::graduations::show);
+    try_route!("PUT", "/admin/graduations/{id}", handlers::graduations::update);
+    try_route!("DELETE", "/admin/graduations/{id}", handlers::graduations::destroy);
 
     // Forms
     try_route!("GET", "/admin/forms", handlers::misc::forms_index);

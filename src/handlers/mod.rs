@@ -1,7 +1,8 @@
-pub mod authorization;
 pub mod auth;
+pub mod authorization;
 pub mod categories;
 pub mod common;
+pub mod graduations;
 pub mod media;
 pub mod members;
 pub mod misc;

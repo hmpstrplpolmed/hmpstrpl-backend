@@ -16,6 +16,14 @@ fn member_count(column: &str, id: i64) -> Result<i64, mysql::Error> {
     db::query_scalar_i64(&sql, p(vec![Value::from(id)]))
 }
 
+fn graduation_count(column: &str, id: i64) -> Result<i64, mysql::Error> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM hmpstrpl_graduations WHERE {} = ?",
+        column
+    );
+    db::query_scalar_i64(&sql, p(vec![Value::from(id)]))
+}
+
 // ===========================================================================
 // Divisions
 // ===========================================================================
@@ -189,12 +197,16 @@ pub fn years_store(req: &Request, _p: &[String]) -> Response {
         );
     }
     let slug = format!("{}-{}", start, end);
+    let wa_link = req
+        .field_str("whatsapp_group_link")
+        .filter(|s| !s.is_empty());
     let (_, id) = db_try!(db::execute(
-        "INSERT INTO hmpstrpl_managementyears (start_year, end_year, slug, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
+        "INSERT INTO hmpstrpl_managementyears (start_year, end_year, slug, whatsapp_group_link, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())",
         p(vec![
             Value::from(start),
             Value::from(end),
-            Value::from(slug)
+            Value::from(slug),
+            Value::from(wa_link),
         ]),
     ));
     let row = db_try!(db::query_one(
@@ -248,15 +260,19 @@ pub fn years_update(req: &Request, params: &[String]) -> Response {
         );
     }
     let slug = format!("{}-{}", start, end);
-    db_try!(db::execute(
-        "UPDATE hmpstrpl_managementyears SET start_year = ?, end_year = ?, slug = ?, updated_at = NOW() WHERE id = ?",
-        p(vec![
-            Value::from(start),
-            Value::from(end),
-            Value::from(slug),
-            Value::from(id)
-        ]),
-    ));
+    let mut sets = vec!["start_year = ?", "end_year = ?", "slug = ?"];
+    let mut binds = vec![Value::from(start), Value::from(end), Value::from(slug)];
+    if let Some(wa) = req.field_str("whatsapp_group_link") {
+        sets.push("whatsapp_group_link = ?");
+        binds.push(Value::from(wa));
+    }
+    sets.push("updated_at = NOW()");
+    binds.push(Value::from(id));
+    let sql = format!(
+        "UPDATE hmpstrpl_managementyears SET {} WHERE id = ?",
+        sets.join(", ")
+    );
+    db_try!(db::execute(&sql, p(binds)));
     let row = db_try!(db::query_one(
         "SELECT * FROM hmpstrpl_managementyears WHERE id = ?",
         p(vec![Value::from(id)])
@@ -274,8 +290,13 @@ pub fn years_destroy(_req: &Request, params: &[String]) -> Response {
         None => return response::error("Management year not found", 404),
     };
     let id = common::obj_i64(&existing, "id").unwrap_or(0);
-    if db_try!(member_count("managementyear_id", id)) > 0 {
-        return response::error("Cannot delete management year with existing members", 409);
+    if db_try!(member_count("managementyear_id", id)) > 0
+        || db_try!(graduation_count("managementyear_id", id)) > 0
+    {
+        return response::error(
+            "Cannot delete management year with existing members or graduations",
+            409,
+        );
     }
     db_try!(db::execute(
         "DELETE FROM hmpstrpl_managementyears WHERE id = ?",

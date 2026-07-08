@@ -1,7 +1,7 @@
 //! Public (non-authenticated) endpoints — the Rust port of `WebController`.
 
 use mysql::Value;
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 
 use crate::config;
 use crate::database::mysql as db;
@@ -31,10 +31,24 @@ pub fn home(_req: &Request, _p: &[String]) -> Response {
         Ok(posts)
     };
 
-    let cat1 = db_try!(db::query_one("SELECT * FROM posts_categories WHERE id = 1", p(vec![])));
-    let cat2 = db_try!(db::query_one("SELECT * FROM posts_categories WHERE id = 2", p(vec![])));
-    let posts1 = if cat1.is_some() { db_try!(fetch(1)) } else { vec![] };
-    let posts2 = if cat2.is_some() { db_try!(fetch(2)) } else { vec![] };
+    let cat1 = db_try!(db::query_one(
+        "SELECT * FROM posts_categories WHERE id = 1",
+        p(vec![])
+    ));
+    let cat2 = db_try!(db::query_one(
+        "SELECT * FROM posts_categories WHERE id = 2",
+        p(vec![])
+    ));
+    let posts1 = if cat1.is_some() {
+        db_try!(fetch(1))
+    } else {
+        vec![]
+    };
+    let posts2 = if cat2.is_some() {
+        db_try!(fetch(2))
+    } else {
+        vec![]
+    };
 
     response::ok(json!({
         "category_1": { "category": cat1.unwrap_or(Json::Null), "posts": posts1 },
@@ -133,7 +147,10 @@ pub fn tags(_req: &Request, _p: &[String]) -> Response {
 
 /// GET /management-years
 pub fn management_years(_req: &Request, _p: &[String]) -> Response {
-    let rows = db_try!(db::query_all("SELECT * FROM hmpstrpl_managementyears", p(vec![])));
+    let rows = db_try!(db::query_all(
+        "SELECT * FROM hmpstrpl_managementyears",
+        p(vec![])
+    ));
     response::ok(Json::Array(rows))
 }
 
@@ -251,7 +268,11 @@ pub fn author(req: &Request, params: &[String]) -> Response {
     let mut rows = db_try!(db::query_all(
         "SELECT * FROM posts WHERE user_id = ? AND status = 'PUBLISHED' \
          ORDER BY published_at DESC LIMIT ? OFFSET ?",
-        p(vec![Value::from(uid), Value::from(per), Value::from((page - 1) * per)]),
+        p(vec![
+            Value::from(uid),
+            Value::from(per),
+            Value::from((page - 1) * per)
+        ]),
     ));
     db_try!(common::enrich_posts(&mut rows));
     let path = format!("{}/author/{}", config::api_base(), username);

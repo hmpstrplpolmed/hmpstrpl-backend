@@ -1,6 +1,5 @@
 //! Admin members CRUD — port of `MemberController`. Members are addressed by
-//! uuid. Only columns that exist in `hmpstrpl_members` are persisted (the DB has
-//! no nim/phone/email/address/bio columns, so those inputs are ignored).
+//! uuid.
 
 use mysql::Value;
 use serde_json::Value as Json;
@@ -88,15 +87,17 @@ pub fn store(req: &Request, _p: &[String]) -> Response {
     if let Err(resp) = validate_fks(division_id, position_id, year_id) {
         return resp;
     }
+    let nim = req.field_str("nim").filter(|s| !s.is_empty());
     let photo = req
         .file("photo")
         .and_then(|f| support::store_upload(f, PHOTO_SUBDIR).ok());
 
     let (_, id) = db_try!(db::execute(
-        "INSERT INTO hmpstrpl_members (uuid, name, managementyear_id, division_id, position_id, photo, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())",
+        "INSERT INTO hmpstrpl_members (uuid, nim, name, managementyear_id, division_id, position_id, photo, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())",
         p(vec![
             Value::from(uuid),
+            Value::from(nim),
             Value::from(name),
             Value::from(year_id),
             Value::from(division_id),
@@ -150,6 +151,10 @@ pub fn update(req: &Request, params: &[String]) -> Response {
     if let Some(name) = req.field_str("name").filter(|s| !s.is_empty()) {
         sets.push("name = ?");
         binds.push(Value::from(name));
+    }
+    if let Some(nim) = req.field_str("nim").filter(|s| !s.is_empty()) {
+        sets.push("nim = ?");
+        binds.push(Value::from(nim));
     }
     if req.has_field("division_id") {
         sets.push("division_id = ?");
