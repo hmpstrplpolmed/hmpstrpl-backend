@@ -5,7 +5,7 @@
 //! the exchange → update the member's persona notes in the background.
 
 use crate::ai::{AIService, memory, tools};
-use crate::{log_err, log_info};
+use crate::{log_err, log_info, log_warn};
 use serde_json::{Value, json};
 use std::future::Future;
 
@@ -100,15 +100,31 @@ pub async fn chat(guild_id: &str, user_id: &str, username: &str, user_message: &
             }
         };
 
-        let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-        if tool_calls.is_empty() {
-            final_content = msg["content"].as_str().unwrap_or("").to_string();
+        let structured = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        let content = msg["content"].as_str().unwrap_or("");
+
+        // Normal structured tool calls, or — if none — a tool call the model
+        // wrote as plain text (a known llama quirk we recover instead of
+        // leaking `<web_search>{…}</web_search>` to the user).
+        let (assistant_msg, tool_calls) = if !structured.is_empty() {
+            (msg.clone(), structured)
+        } else if let Some(recovered) =
+            crate::ai::recover_inline_tool_call(content, tools::TOOL_NAMES)
+        {
+            log_warn!("Recovered inline tool call from assistant content");
+            let calls = recovered["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            (recovered, calls)
+        } else {
+            final_content = content.to_string();
             break;
-        }
+        };
 
         // Keep the assistant message (with its tool_calls) in the transcript,
         // then answer each call with a `tool` message.
-        messages.push(msg.clone());
+        messages.push(assistant_msg);
         for call in &tool_calls {
             let id = call["id"].as_str().unwrap_or("");
             let name = call["function"]["name"].as_str().unwrap_or("");

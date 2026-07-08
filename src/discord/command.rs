@@ -27,6 +27,104 @@ fn help_text(bot_name: &str) -> String {
     )
 }
 
+/// Answer a message that has image attachments using the vision model. The
+/// exchange is saved to memory so later text chats stay coherent.
+async fn handle_vision(ctx: &Context, msg: &Message, prompt: &str, images: Vec<(String, String)>) {
+    let _typing = msg.channel_id.start_typing(&ctx.http);
+    log_info!(
+        "[Vision] {} image(s) from {}",
+        images.len(),
+        msg.author.name
+    );
+    let (_ok, answer) = AIService::vision(prompt, &images).await;
+
+    let chunks = AIService::split_long_message(&answer);
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        if let Err(e) = msg.channel_id.say(&ctx.http, chunk).await {
+            log_err!("Failed to send vision response: {}", e);
+        }
+    }
+
+    // Persist so the text chat remembers this happened.
+    let guild_id = msg
+        .guild_id
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "dm".into());
+    let user_id = msg.author.id.to_string();
+    let user_note = format!("[mengirim {} gambar] {}", images.len(), prompt);
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::ai::memory::append_turn(&guild_id, &user_id, "user", &user_note);
+        crate::ai::memory::append_turn(&guild_id, &user_id, "assistant", &answer);
+    })
+    .await;
+}
+
+/// Download the message's image attachments as `(mime_type, base64)` pairs
+/// (capped, to bound payload size).
+async fn collect_image_attachments(msg: &Message) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for att in &msg.attachments {
+        let is_image = att
+            .content_type
+            .as_deref()
+            .map(|c| c.starts_with("image/"))
+            .unwrap_or(false)
+            || matches!(
+                att.filename
+                    .rsplit('.')
+                    .next()
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+            );
+        if !is_image {
+            continue;
+        }
+        match att.download().await {
+            Ok(bytes) => {
+                let mime = att
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "image/png".to_string());
+                out.push((mime, base64_encode(&bytes)));
+            }
+            Err(e) => log_err!("Failed to download attachment {}: {}", att.filename, e),
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// Standard base64 encoding (no external crate).
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Natural conversation with per-member memory + tool-calling. Used for mentions
 /// so the bot "remembers" each member and can search music / the web on demand.
 async fn handle_chat(ctx: &Context, msg: &Message, prompt: &str) {
@@ -140,6 +238,22 @@ pub async fn handle_message(ctx: Context, msg: Message) {
     );
 
     let rest = strip_mention(&msg.content, bot_id);
+
+    // If the message carries image attachments, solve it with the vision model
+    // (Gemma/Gemini) instead of the text tool-calling chat.
+    if !msg.attachments.is_empty() {
+        let images = collect_image_attachments(&msg).await;
+        if !images.is_empty() {
+            let prompt = if rest.trim().is_empty() {
+                "Tolong jelaskan gambar/file ini.".to_string()
+            } else {
+                rest.clone()
+            };
+            handle_vision(&ctx, &msg, &prompt, images).await;
+            return;
+        }
+    }
+
     if rest.is_empty() {
         // Mentioned with no text. Empty `content` means the Message Content
         // intent isn't delivering; otherwise it's a bare "@Plana" greeting.

@@ -7,6 +7,10 @@ use crate::rag::searcher;
 use crate::spotify::SpotifyService;
 use serde_json::{Value, json};
 
+/// Names of the tools we expose — used to recognise malformed inline tool calls
+/// the model sometimes writes as plain text.
+pub const TOOL_NAMES: &[&str] = &["search_music", "web_search"];
+
 /// OpenAI/Groq `tools` array advertised to the model.
 pub fn specs() -> Value {
     json!([
