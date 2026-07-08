@@ -20,25 +20,53 @@ use std::time::Duration;
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const MAX_RESULTS: usize = 5;
+/// How many of the top result links to actually open and read.
+const PAGES_TO_OPEN: usize = 2;
+/// Max characters of extracted page text kept per opened page.
+const PAGE_TEXT_LIMIT: usize = 1200;
 
 struct SearchResult {
     title: String,
     url: String,
     snippet: String,
+    /// Readable text extracted from actually opening the page (RAG step).
+    content: Option<String>,
 }
 
-/// Search the web and return a compact JSON digest of the top results. Tries
-/// the `html` endpoint first, then falls back to the lighter `lite` endpoint
-/// (different markup) if that 403s or yields nothing.
+/// Search the web, open the top result pages, and return a JSON digest with the
+/// extracted page content (RAG). Falls back from the `html` to the `lite`
+/// endpoint if the first is blocked or empty.
 pub async fn search(query: &str) -> String {
     let query = query.trim();
     if query.is_empty() {
         return json!({"error": "query kosong"}).to_string();
     }
+
+    let mut results = match run_search(query).await {
+        Ok(r) => r,
+        Err(e) => {
+            log_warn!("[web_search] '{}' failed: {}", query, e);
+            return json!({ "error": format!("web_search gagal: {}", e), "query": query })
+                .to_string();
+        }
+    };
+
+    // RAG step: actually open the top links and extract readable page text.
+    for r in results.iter_mut().take(PAGES_TO_OPEN) {
+        match fetch_page_text(&r.url).await {
+            Ok(text) if !text.is_empty() => r.content = Some(text),
+            Ok(_) => {}
+            Err(e) => log_info!("[web_search] could not open {}: {}", r.url, e),
+        }
+    }
+
+    format_results(query, &results)
+}
+
+/// Query DuckDuckGo (html endpoint, then lite fallback) and parse the results.
+async fn run_search(query: &str) -> Result<Vec<SearchResult>, String> {
     let q = encode_query(query);
 
-    // Endpoint 1: html.duckduckgo.com/html/
-    let mut last_err;
     match fetch_body(
         "html.duckduckgo.com",
         &format!("https://html.duckduckgo.com/html/?q={}&kl=id-id", q),
@@ -53,18 +81,13 @@ pub async fn search(query: &str) -> String {
                     query,
                     results.len()
                 );
-                return format_results(query, &results);
+                return Ok(results);
             }
-            last_err = "html: 0 results".to_string();
+            log_warn!("[web_search] html: 0 results; trying lite");
         }
-        Err(e) => last_err = format!("html: {}", e),
+        Err(e) => log_warn!("[web_search] html endpoint failed ({}); trying lite", e),
     }
 
-    // Endpoint 2 (fallback): lite.duckduckgo.com/lite/
-    log_warn!(
-        "[web_search] html endpoint failed ({}); trying lite",
-        last_err
-    );
     match fetch_body(
         "lite.duckduckgo.com",
         &format!("https://lite.duckduckgo.com/lite/?q={}&kl=id-id", q),
@@ -73,43 +96,45 @@ pub async fn search(query: &str) -> String {
     {
         Ok(body) => {
             let results = parse_lite_results(&body);
-            if !results.is_empty() {
-                log_info!(
-                    "[web_search] '{}' -> {} results (lite)",
-                    query,
-                    results.len()
-                );
-                return format_results(query, &results);
+            if results.is_empty() {
+                return Err("both endpoints returned 0 results".into());
             }
-            last_err = format!("{}; lite: 0 results", last_err);
+            log_info!(
+                "[web_search] '{}' -> {} results (lite)",
+                query,
+                results.len()
+            );
+            Ok(results)
         }
-        Err(e) => last_err = format!("{}; lite: {}", last_err, e),
+        Err(e) => Err(format!("both endpoints failed (last: {})", e)),
     }
-
-    log_warn!("[web_search] '{}' failed: {}", query, last_err);
-    json!({ "error": format!("web_search gagal: {}", last_err), "query": query }).to_string()
 }
 
-/// Fetch a URL's body, resolving the host with the built-in DNS and trying each
-/// resolved IP in turn (then a normal-resolution attempt). Returns the body of
-/// the first HTTP 200 response, or the last error.
+/// Fetch a URL's body. Tries **system resolution first** (matches the browser
+/// and is the most reliable path), then falls back to our built-in-DNS IPs —
+/// which keeps things working on static musl builds without pinning a possibly
+/// geo-wrong IP up front. Logs each attempt so failures are diagnosable.
 async fn fetch_body(host: &str, url: &str) -> Result<String, String> {
-    let mut attempts: Vec<Option<IpAddr>> = match dns::resolve_a(host) {
-        Ok(ips) => ips.into_iter().map(|ip| Some(IpAddr::V4(ip))).collect(),
-        Err(e) => {
-            log_warn!("built-in DNS failed for {}: {} (falling back)", host, e);
-            Vec::new()
-        }
-    };
-    attempts.push(None);
+    let mut attempts: Vec<Option<IpAddr>> = vec![None];
+    if let Ok(ips) = dns::resolve_a(host) {
+        attempts.extend(ips.into_iter().map(|ip| Some(IpAddr::V4(ip))));
+    }
 
-    let mut last_err = String::from("no attempt succeeded");
+    let mut last_err = String::from("no attempt");
     for ip in attempts {
+        let via = ip
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "system-dns".into());
         match fetch(ip, host, url).await {
             Ok((200, body)) => return Ok(body),
-            Ok((403, _)) => last_err = "403 (Cloudflare/bot block)".into(),
-            Ok((status, _)) => last_err = format!("HTTP {}", status),
-            Err(e) => last_err = e,
+            Ok((status, _)) => {
+                last_err = format!("HTTP {}", status);
+                log_info!("[web_search] {} via {} -> {}", host, via, last_err);
+            }
+            Err(e) => {
+                log_info!("[web_search] {} via {} -> {}", host, via, e);
+                last_err = e;
+            }
         }
     }
     Err(last_err)
@@ -119,6 +144,7 @@ async fn fetch_body(host: &str, url: &str) -> Result<String, String> {
 async fn fetch(ip: Option<IpAddr>, host: &str, url: &str) -> Result<(u16, String), String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(6))
         .user_agent(BROWSER_UA);
     if let Some(ip) = ip {
         // Port is ignored by reqwest here; the URL's port (443) is used.
@@ -148,6 +174,70 @@ async fn fetch(ip: Option<IpAddr>, host: &str, url: &str) -> Result<(u16, String
     Ok((status, body))
 }
 
+/// Open a result URL and extract readable text (scripts/styles/tags removed).
+async fn fetch_page_text(url: &str) -> Result<String, String> {
+    let host = host_of(url).ok_or_else(|| "bad url".to_string())?;
+    let body = fetch_body(&host, url).await?;
+    let text = extract_readable_text(&body);
+    log_info!("[web_search] opened {} ({} chars)", url, text.len());
+    Ok(text)
+}
+
+/// Strip scripts/styles/tags/entities from HTML and return collapsed, truncated
+/// readable text.
+fn extract_readable_text(html: &str) -> String {
+    let no_script = remove_block(html, "<script", "</script>");
+    let no_style = remove_block(&no_script, "<style", "</style>");
+    // Replace each tag with a space so adjacent block text doesn't glue together.
+    let mut spaced = String::with_capacity(no_style.len());
+    let mut in_tag = false;
+    for c in no_style.chars() {
+        match c {
+            '<' => {
+                in_tag = true;
+                spaced.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => spaced.push(c),
+            _ => {}
+        }
+    }
+    let text = html_unescape(&spaced);
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(PAGE_TEXT_LIMIT).collect()
+}
+
+/// Remove every `open..close` block (case-sensitive) from `s`.
+fn remove_block(s: &str, open: &str, close: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(open) {
+        out.push_str(&rest[..i]);
+        match rest[i..].find(close) {
+            Some(j) => rest = &rest[i + j + close.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract the host from an absolute URL (`scheme://host[:port]/…`).
+fn host_of(url: &str) -> Option<String> {
+    let after = url.split("://").nth(1)?;
+    let authority = after.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
 /// Extract (title, url, snippet) triples from a DuckDuckGo HTML results page.
 fn parse_html_results(body: &str) -> Vec<SearchResult> {
     let mut out = Vec::new();
@@ -164,13 +254,14 @@ fn parse_html_results(body: &str) -> Vec<SearchResult> {
 
         let url = decode_ddg_url(&href);
         let title = html_unescape(&strip_tags(&title));
-        if title.is_empty() || url.is_empty() {
+        if title.is_empty() || url.is_empty() || is_ad_url(&url) {
             continue;
         }
         out.push(SearchResult {
             title,
             url,
             snippet: html_unescape(&strip_tags(&snippet)),
+            content: None,
         });
         if out.len() >= MAX_RESULTS {
             break;
@@ -224,11 +315,12 @@ fn parse_lite_results(body: &str) -> Vec<SearchResult> {
         if let (Some(h), Some(t)) = (href, title) {
             let url = decode_ddg_url(&h);
             let title = html_unescape(&strip_tags(&t));
-            if !title.is_empty() && !url.is_empty() {
+            if !title.is_empty() && !url.is_empty() && !is_ad_url(&url) {
                 out.push(SearchResult {
                     title,
                     url,
                     snippet: html_unescape(&strip_tags(&snippet)),
+                    content: None,
                 });
             }
         }
@@ -239,11 +331,18 @@ fn parse_lite_results(body: &str) -> Vec<SearchResult> {
     out
 }
 
-/// Render results as compact JSON for the model.
+/// Render results as compact JSON for the model, including extracted page
+/// content where we managed to open the link.
 fn format_results(query: &str, results: &[SearchResult]) -> String {
     let items: Vec<_> = results
         .iter()
-        .map(|r| json!({ "title": r.title, "url": r.url, "snippet": r.snippet }))
+        .map(|r| {
+            let mut o = json!({ "title": r.title, "url": r.url, "snippet": r.snippet });
+            if let Some(content) = &r.content {
+                o["content"] = json!(content);
+            }
+            o
+        })
         .collect();
     json!({ "query": query, "results": items }).to_string()
 }
@@ -294,6 +393,14 @@ fn url_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Detect DuckDuckGo sponsored/ad result links (the `y.js` ad redirects), which
+/// are useless as sources and 403 when opened.
+fn is_ad_url(url: &str) -> bool {
+    url.contains("duckduckgo.com/y.js")
+        || url.contains("ad_provider=")
+        || url.contains("ad_domain=")
 }
 
 /// Turn a DuckDuckGo result href into the real target URL. DDG wraps links as

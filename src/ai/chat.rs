@@ -24,8 +24,10 @@ fn system_prompt(username: &str, persona: Option<&str>) -> String {
          PENTING soal tools: kalau sebuah tool mengembalikan data (JSON), PERCAYAI \
          dan pakai data itu sebagai fakta. JANGAN bilang 'tidak ditemukan' kalau \
          tool sudah memberi hasil. Sajikan hasilnya dengan rapi (mis. judul, artis, \
-         durasi, link untuk lagu). Kalau tool mengembalikan {{\"error\": ...}}, baru \
-         sampaikan dengan sopan bahwa pencarian gagal.",
+         durasi, link untuk lagu). Untuk web_search: rangkum jawaban dari field \
+         'content'/'snippet' hasil pencarian, jawab langsung ke pertanyaan user, \
+         lalu sebutkan sumbernya (url) di akhir. Kalau tool mengembalikan \
+         {{\"error\": ...}}, baru sampaikan dengan sopan bahwa pencarian gagal.",
         username
     );
     if let Some(p) = persona {

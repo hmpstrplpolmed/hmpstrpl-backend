@@ -21,3 +21,9 @@ hex = "0.4"
 # Surfaces serenity's internal gateway/HTTP logs (intent rejections, reconnects,
 # rate limits) which are otherwise silent. Controlled via RUST_LOG.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Live, manually-run test for the RAG web search. Not built by `cargo build`;
+# run with: cargo run --example rag_test -- "your query"
+[[example]]
+name = "rag_test"
+path = "test/rag_test.rs"
