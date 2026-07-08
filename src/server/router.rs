@@ -83,6 +83,11 @@ pub fn dispatch(req: &Request) -> Response {
         }
     }
 
+    // Discord interactions endpoint (root level, no /api/v1 prefix).
+    if req.path == "/interactions" && req.method == "POST" {
+        return crate::handlers::discord_interactions::handle(req);
+    }
+
     // Everything else lives under /api/v1.
     let full = req.path.as_str();
     let path = match full.strip_prefix(config::api_base()) {
@@ -300,9 +305,21 @@ pub fn dispatch(req: &Request) -> Response {
     // Graduations
     try_route!("GET", "/admin/graduations", handlers::graduations::index);
     try_route!("POST", "/admin/graduations", handlers::graduations::store);
-    try_route!("GET", "/admin/graduations/{id}", handlers::graduations::show);
-    try_route!("PUT", "/admin/graduations/{id}", handlers::graduations::update);
-    try_route!("DELETE", "/admin/graduations/{id}", handlers::graduations::destroy);
+    try_route!(
+        "GET",
+        "/admin/graduations/{id}",
+        handlers::graduations::show
+    );
+    try_route!(
+        "PUT",
+        "/admin/graduations/{id}",
+        handlers::graduations::update
+    );
+    try_route!(
+        "DELETE",
+        "/admin/graduations/{id}",
+        handlers::graduations::destroy
+    );
 
     // Forms
     try_route!("GET", "/admin/forms", handlers::misc::forms_index);

@@ -1,0 +1,406 @@
+use crate::ai::AIService;
+use crate::spotify::SpotifyService;
+use crate::{log_err, log_info, log_warn};
+use serenity::builder::{
+    CreateCommand, CreateCommandOption, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+};
+use serenity::model::application::{CommandOptionType, Interaction};
+use serenity::model::channel::Message;
+use serenity::model::id::UserId;
+use serenity::prelude::*;
+use std::time::Instant;
+
+fn help_text(bot_name: &str) -> String {
+    let cmds = vec![
+        "• `test` - Cek bot",
+        "• `sapa` - Bot menyapamu",
+        "• `ping` - Cek latency bot",
+        "• `help` - Menampilkan list command",
+        "• `ask <message>` - Chat dengan AI (Groq + Gemini)",
+        "• `carimusic <music>` - Cari musik di Spotify",
+    ];
+    format!(
+        "📋 **Daftar Command:**\n{}\n\nKetik `@{} <command>` untuk menjalankan.",
+        cmds.join("\n"),
+        bot_name
+    )
+}
+
+async fn handle_ask(ctx: &Context, msg: &Message, prompt: &str) -> String {
+    let _typing = msg.channel_id.start_typing(&ctx.http);
+    let (success, response) = AIService::send_request(prompt).await;
+    let text = if success { response } else { response };
+    let chunks = AIService::split_long_message(&text);
+    let first = chunks.first().cloned().unwrap_or_default();
+    if let Err(e) = msg.channel_id.say(&ctx.http, &first).await {
+        log_err!("Failed to send AI response: {}", e);
+    }
+    for chunk in chunks.iter().skip(1) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if let Err(e) = msg.channel_id.say(&ctx.http, chunk).await {
+            log_err!("Failed to send followup AI: {}", e);
+        }
+    }
+    String::new()
+}
+
+async fn handle_carimusic(ctx: &Context, msg: &Message, query: &str) -> String {
+    let _t = msg.channel_id.start_typing(&ctx.http);
+    let mut spotify = SpotifyService::new();
+    let result = spotify.search_track(query).await;
+    match result {
+        Ok(data) => {
+            let title = data["title"].as_str().unwrap_or("Unknown");
+            let artist = data["artist"].as_str().unwrap_or("");
+            let duration = data["duration"].as_str().unwrap_or("");
+            let url = data["url"].as_str().unwrap_or("");
+            format!(
+                "✅ **{}**\n👤 {}\n⏱️ {}\n🔗 {}",
+                title, artist, duration, url
+            )
+        }
+        Err(e) => format!("❌ Gagal mencari musik: {}", e),
+    }
+}
+
+/// Send a plain message to the channel, logging (instead of silently dropping)
+/// any failure — a failed send is almost always a missing "Send Messages"
+/// permission for the bot in that channel.
+async fn reply(ctx: &Context, msg: &Message, text: impl Into<String>) {
+    if let Err(e) = msg.channel_id.say(&ctx.http, text.into()).await {
+        log_err!(
+            "Failed to send message to channel {}: {} \
+             (does the bot have the 'Send Messages' permission there?)",
+            msg.channel_id,
+            e
+        );
+    }
+}
+
+/// Remove the bot's mention token (`<@id>` / `<@!id>`) from anywhere in the
+/// message and return the remaining text with whitespace collapsed. So both
+/// `@Plana help` and `halo @Plana apa kabar` yield usable text.
+fn strip_mention(content: &str, bot_id: UserId) -> String {
+    let m1 = format!("<@{}>", bot_id);
+    let m2 = format!("<@!{}>", bot_id);
+    content
+        .replace(&m1, " ")
+        .replace(&m2, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub async fn handle_message(ctx: Context, msg: Message) {
+    let guild_name = msg
+        .guild_id
+        .and_then(|gid| ctx.cache.guild(gid))
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| "DM".into());
+
+    log_info!(
+        "[MSG] {} #{} | {} ({}): {}",
+        guild_name,
+        msg.channel_id,
+        msg.author.name,
+        msg.author.id,
+        msg.content
+    );
+
+    if msg.author.bot {
+        return;
+    }
+    let (bot_id, bot_name) = {
+        let me = ctx.cache.current_user();
+        (me.id, me.name.clone())
+    };
+
+    // `mentions` is delivered by Discord even without the Message Content
+    // intent, but `content` is empty without it. Detect the mention via the
+    // parsed list so we still react even if the raw text is unavailable.
+    let mentioned = msg.mentions.iter().any(|u| u.id == bot_id)
+        || msg.content.contains(&format!("<@{}>", bot_id))
+        || msg.content.contains(&format!("<@!{}>", bot_id));
+    if !mentioned {
+        return;
+    }
+
+    log_info!(
+        "[Mention] from {} ({}): content={:?}",
+        msg.author.name,
+        msg.author.id,
+        msg.content
+    );
+
+    let rest = strip_mention(&msg.content, bot_id);
+    if rest.is_empty() {
+        // Mentioned with no text. Empty `content` means the Message Content
+        // intent isn't delivering; otherwise it's a bare "@Plana" greeting.
+        if msg.content.trim().is_empty() {
+            log_warn!(
+                "Mentioned but message content is empty — enable the \
+                 'Message Content Intent' in the Discord Developer Portal \
+                 and restart the bot."
+            );
+            reply(&ctx, &msg, help_text(&bot_name)).await;
+        } else {
+            reply(
+                &ctx,
+                &msg,
+                format!(
+                    "👋 Halo <@{}>! Ada yang bisa kubantu? Ketik `help` untuk daftar command.",
+                    msg.author.id
+                ),
+            )
+            .await;
+        }
+        return;
+    }
+    let parts: Vec<&str> = rest.splitn(2, |c: char| c.is_whitespace()).collect();
+    let cmd = parts.first().unwrap_or(&"");
+    let arg = parts.get(1).unwrap_or(&"").trim();
+
+    log_info!("[Mention Command] {} from {}", cmd, msg.author.name);
+
+    match *cmd {
+        "test" => {
+            reply(&ctx, &msg, "👋 This bot uses Rust programming language!").await;
+        }
+        "sapa" => {
+            reply(
+                &ctx,
+                &msg,
+                format!("👋 Halo <@{}>! Selamat datang!", msg.author.id),
+            )
+            .await;
+        }
+        "ping" => {
+            let now = Instant::now();
+            match msg.channel_id.say(&ctx.http, "🏓 Pong!").await {
+                Ok(mut replied) => {
+                    let elapsed = now.elapsed().as_millis();
+                    let _ = replied
+                        .edit(
+                            &ctx.http,
+                            serenity::builder::EditMessage::new()
+                                .content(format!("🏓 Pong! Latency: {}ms", elapsed.min(9999))),
+                        )
+                        .await;
+                }
+                Err(e) => log_err!("Failed to send ping: {}", e),
+            }
+        }
+        "help" => {
+            reply(&ctx, &msg, help_text(&bot_name)).await;
+        }
+        "ask" => {
+            if arg.is_empty() {
+                reply(&ctx, &msg, "❌ Pesan tidak boleh kosong!").await;
+            } else {
+                handle_ask(&ctx, &msg, arg).await;
+            }
+        }
+        "carimusic" => {
+            if arg.is_empty() {
+                reply(&ctx, &msg, "❌ Harap masukkan judul musik!").await;
+            } else {
+                let resp = handle_carimusic(&ctx, &msg, arg).await;
+                reply(&ctx, &msg, resp).await;
+            }
+        }
+        // Not a known command — treat the whole message as an AI chat prompt
+        // so mentions are interactive (e.g. "halo @Plana apa kabar").
+        _ => {
+            handle_ask(&ctx, &msg, &rest).await;
+        }
+    }
+}
+
+// ── Slash command handler ──────────────────────────────────────────────
+
+pub async fn interaction_create(ctx: Context, interaction: Interaction) {
+    if let Interaction::Command(command) = interaction {
+        log_info!(
+            "[Slash Command] /{} from {} ({})",
+            command.data.name,
+            command.user.name,
+            command.user.id
+        );
+        let content = match command.data.name.as_str() {
+            "test" => "👋 This bot uses Rust programming language!".to_string(),
+            "sapa" => {
+                let user = &command.user;
+                format!("👋 Halo <@{}>! Selamat datang!", user.id)
+            }
+            "ping" => {
+                let ping = Instant::now();
+                if let Err(e) = command
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new().content("🏓 Pong!"),
+                        ),
+                    )
+                    .await
+                {
+                    log_err!("Failed to respond to /ping: {}", e);
+                    return;
+                }
+                let elapsed = ping.elapsed().as_millis();
+                if let Err(e) = command
+                    .edit_response(
+                        &ctx.http,
+                        serenity::builder::EditInteractionResponse::new()
+                            .content(format!("🏓 Pong! Latency: {}ms", elapsed.min(9999))),
+                    )
+                    .await
+                {
+                    log_err!("Failed to edit /ping response: {}", e);
+                }
+                return;
+            }
+            "help" => {
+                let bot_name = ctx.cache.current_user().name.clone();
+                help_text(&bot_name)
+            }
+            "ask" => {
+                let prompt = command
+                    .data
+                    .options
+                    .first()
+                    .and_then(|o| o.value.as_str())
+                    .unwrap_or("");
+                if prompt.is_empty() {
+                    "❌ Pesan tidak boleh kosong!".to_string()
+                } else {
+                    if let Err(e) = command
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Defer(
+                                CreateInteractionResponseMessage::new(),
+                            ),
+                        )
+                        .await
+                    {
+                        log_err!("Failed to defer /ask response: {}", e);
+                        return;
+                    }
+                    let (success, response) = AIService::send_request(prompt).await;
+                    let msg = if success { response } else { response };
+                    let chunks = AIService::split_long_message(&msg);
+                    let first = chunks.first().cloned().unwrap_or_default();
+                    if let Err(e) = command
+                        .edit_response(
+                            &ctx.http,
+                            serenity::builder::EditInteractionResponse::new().content(first),
+                        )
+                        .await
+                    {
+                        log_err!("Failed to edit AI response: {}", e);
+                    }
+                    for chunk in chunks.iter().skip(1) {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if let Err(e) = command
+                            .create_followup(
+                                &ctx.http,
+                                CreateInteractionResponseFollowup::new().content(chunk),
+                            )
+                            .await
+                        {
+                            log_err!("Failed to send followup AI response: {}", e);
+                        }
+                    }
+                    return;
+                }
+            }
+            "carimusic" => {
+                let query = command
+                    .data
+                    .options
+                    .first()
+                    .and_then(|o| o.value.as_str())
+                    .unwrap_or("");
+                if query.is_empty() {
+                    "❌ Harap masukkan judul musik!".to_string()
+                } else {
+                    if let Err(e) = command
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Defer(
+                                CreateInteractionResponseMessage::new(),
+                            ),
+                        )
+                        .await
+                    {
+                        log_err!("Failed to defer /carimusic response: {}", e);
+                        return;
+                    }
+                    let mut spotify = SpotifyService::new();
+                    let result = spotify.search_track(query).await;
+                    let msg = match result {
+                        Ok(data) => {
+                            let title = data["title"].as_str().unwrap_or("Unknown");
+                            let artist = data["artist"].as_str().unwrap_or("");
+                            let duration = data["duration"].as_str().unwrap_or("");
+                            let url = data["url"].as_str().unwrap_or("");
+                            format!(
+                                "✅ **{}**\n👤 {}\n⏱️ {}\n🔗 {}",
+                                title, artist, duration, url
+                            )
+                        }
+                        Err(e) => format!("❌ Gagal mencari musik: {}", e),
+                    };
+                    if let Err(e) = command
+                        .edit_response(
+                            &ctx.http,
+                            serenity::builder::EditInteractionResponse::new().content(msg),
+                        )
+                        .await
+                    {
+                        log_err!("Failed to edit Spotify response: {}", e);
+                    }
+                    return;
+                }
+            }
+            _ => format!("❌ Command `{}` tidak dikenal!", command.data.name),
+        };
+        let msg = CreateInteractionResponseMessage::new().content(content);
+        let resp = CreateInteractionResponse::Message(msg);
+        if let Err(why) = command.create_response(&ctx.http, resp).await {
+            log_err!("Cannot respond to slash command: {:?}", why);
+        }
+    }
+}
+
+pub async fn register_commands(ctx: &Context) -> Result<(), serenity::Error> {
+    let cmds = vec![
+        CreateCommand::new("test").description("Cek bot"),
+        CreateCommand::new("sapa").description("Bot akan menyapamu"),
+        CreateCommand::new("ping").description("Cek latency bot"),
+        CreateCommand::new("help").description("Menampilkan list command"),
+        CreateCommand::new("ask")
+            .description("Chat dengan AI (Groq + Gemini)")
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "message",
+                    "Pesan yang ingin ditanyakan",
+                )
+                .required(true),
+            ),
+        CreateCommand::new("carimusic")
+            .description("Cari musik di Spotify")
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "music",
+                    "Judul musik yang ingin dicari",
+                )
+                .required(true),
+            ),
+    ];
+    let registered = ctx.http.create_global_commands(&cmds).await?;
+    log_info!("Registered {} global slash commands", registered.len());
+    Ok(())
+}

@@ -26,7 +26,7 @@ static:
 
 ## run: run the API with a dev build (cargo run)
 run:
-	cargo run
+	RUST_LOG="warn,serenity=info" cargo run
 
 ## strip: build the static binary and strip its symbols (smaller file)
 strip: static

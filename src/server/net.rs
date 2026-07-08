@@ -11,7 +11,7 @@ use crate::server::http::{Request, Response};
 use crate::server::router;
 use crate::{debug, log_err, log_info};
 
-pub fn run() {
+pub async fn run() {
     let listener = match TcpListener::bind(config::bind_addr()) {
         Ok(l) => l,
         Err(e) => {

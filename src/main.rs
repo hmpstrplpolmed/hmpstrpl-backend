@@ -1,11 +1,24 @@
+mod ai;
 mod config;
 mod database;
+mod discord;
 mod handlers;
 mod server;
+mod spotify;
 mod support;
 mod utils;
 
-fn main() {
+#[tokio::main]
+async fn main() {
+    // Show serenity's gateway/HTTP diagnostics (default: warnings + serenity
+    // info). Override with e.g. RUST_LOG=serenity=debug.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,serenity=info".into()),
+        )
+        .init();
+
     config::init();
     log_info!("Starting HMPS TRPL API");
 
@@ -15,5 +28,13 @@ fn main() {
     }
     log_info!("Database connected ({})", config::database_url());
 
-    server::run();
+    // `server::run()` uses a blocking `TcpListener::incoming()` accept loop, so
+    // it must NOT share a task with the Discord gateway — otherwise it starves
+    // the gateway future and it never connects (no message events, no mentions).
+    // Run the gateway as its own task on the multi-threaded runtime.
+    let gateway = tokio::spawn(discord::discord::client());
+    server::run().await;
+    if let Err(e) = gateway.await {
+        log_err!("Discord gateway task ended: {}", e);
+    }
 }

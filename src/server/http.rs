@@ -25,6 +25,7 @@ pub struct Request {
     pub headers: HashMap<String, String>,
     pub fields: HashMap<String, Json>,
     pub files: HashMap<String, UploadedFile>,
+    pub raw_body: Vec<u8>,
 }
 
 impl Request {
@@ -81,6 +82,8 @@ impl Request {
         let content_type_raw = headers.get("content-type").cloned().unwrap_or_default();
         let content_type = content_type_raw.to_ascii_lowercase();
 
+        let raw_body = body.clone();
+
         let mut fields: HashMap<String, Json> = HashMap::new();
         let mut files: HashMap<String, UploadedFile> = HashMap::new();
 
@@ -108,6 +111,7 @@ impl Request {
             headers,
             fields,
             files,
+            raw_body,
         })
     }
 

@@ -20,12 +20,20 @@ pub struct Config {
     pub default_category_id: i64,
     pub per_page: i64,
     pub storage_dir: String,
+    pub discord_token: String,
+    pub app_discord_id: String,
+    pub groq_api_key: String,
+    pub gemini_api_key: String,
+    pub spotify_client_id: String,
+    pub spotify_client_secret: String,
+    pub discord_public_key: String,
 }
 
 static CFG: OnceLock<Config> = OnceLock::new();
 
 fn cfg() -> &'static Config {
-    CFG.get().expect("config not initialized; call config::init() first")
+    CFG.get()
+        .expect("config not initialized; call config::init() first")
 }
 
 // ---- accessors --------------------------------------------------------------
@@ -56,6 +64,27 @@ pub fn per_page() -> i64 {
 }
 pub fn storage_dir() -> &'static str {
     &cfg().storage_dir
+}
+pub fn discord_token() -> &'static str {
+    &cfg().discord_token
+}
+pub fn app_discord_id() -> &'static str {
+    &cfg().app_discord_id
+}
+pub fn groq_api_key() -> &'static str {
+    &cfg().groq_api_key
+}
+pub fn gemini_api_key() -> &'static str {
+    &cfg().gemini_api_key
+}
+pub fn spotify_client_id() -> &'static str {
+    &cfg().spotify_client_id
+}
+pub fn spotify_client_secret() -> &'static str {
+    &cfg().spotify_client_secret
+}
+pub fn discord_public_key() -> &'static str {
+    &cfg().discord_public_key
 }
 
 // ---- loading ----------------------------------------------------------------
@@ -98,7 +127,9 @@ fn get_str(env: &HashMap<String, String>, key: &str, default: &str) -> String {
 }
 
 fn get_i64(env: &HashMap<String, String>, key: &str, default: i64) -> i64 {
-    lookup(env, key).and_then(|v| v.parse().ok()).unwrap_or(default)
+    lookup(env, key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Percent-encode characters that would break a `mysql://` URL's userinfo.
@@ -140,12 +171,19 @@ pub fn init() {
         database_url,
         bind_addr: get_str(&env, "BIND_ADDR", "127.0.0.1:5000"),
         api_base: get_str(&env, "API_BASE", "/api/v1"),
-        expect_user_author: get_str(&env, "API_USER_AUTHOR", "Hylmi"),
-        expect_kampus_user: get_str(&env, "API_KAMPUS_USER", "Polmed"),
+        expect_user_author: get_str(&env, "API_USER_AUTHOR", ""),
+        expect_kampus_user: get_str(&env, "API_KAMPUS_USER", ""),
         default_user_id: get_i64(&env, "DEFAULT_USER_ID", 1),
         default_category_id: get_i64(&env, "DEFAULT_CATEGORY_ID", 1),
         per_page: get_i64(&env, "PER_PAGE", 10),
         storage_dir: get_str(&env, "STORAGE_DIR", "storage/app/public"),
+        discord_token: get_str(&env, "DISCORD_TOKEN", ""),
+        app_discord_id: get_str(&env, "APP_DISCORD_ID", ""),
+        groq_api_key: get_str(&env, "GROQ_API_KEY", ""),
+        gemini_api_key: get_str(&env, "GEMINI_API_KEY", ""),
+        spotify_client_id: get_str(&env, "SPOTIFY_CLIENT_ID", ""),
+        spotify_client_secret: get_str(&env, "SPOTIFY_CLIENT_SECRET", ""),
+        discord_public_key: get_str(&env, "DISCORD_PUBLIC_KEY", ""),
     };
 
     let _ = CFG.set(config);
