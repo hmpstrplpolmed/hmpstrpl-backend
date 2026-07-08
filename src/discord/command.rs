@@ -27,22 +27,28 @@ fn help_text(bot_name: &str) -> String {
     )
 }
 
-async fn handle_ask(ctx: &Context, msg: &Message, prompt: &str) -> String {
+/// Natural conversation with per-member memory + tool-calling. Used for mentions
+/// so the bot "remembers" each member and can search music / the web on demand.
+async fn handle_chat(ctx: &Context, msg: &Message, prompt: &str) {
     let _typing = msg.channel_id.start_typing(&ctx.http);
-    let (success, response) = AIService::send_request(prompt).await;
-    let text = if success { response } else { response };
-    let chunks = AIService::split_long_message(&text);
-    let first = chunks.first().cloned().unwrap_or_default();
-    if let Err(e) = msg.channel_id.say(&ctx.http, &first).await {
-        log_err!("Failed to send AI response: {}", e);
-    }
-    for chunk in chunks.iter().skip(1) {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let guild_id = msg
+        .guild_id
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "dm".into());
+    let user_id = msg.author.id.to_string();
+    let username = msg.author.name.clone();
+
+    let reply_text = crate::ai::chat::chat(&guild_id, &user_id, &username, prompt).await;
+
+    let chunks = AIService::split_long_message(&reply_text);
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
         if let Err(e) = msg.channel_id.say(&ctx.http, chunk).await {
-            log_err!("Failed to send followup AI: {}", e);
+            log_err!("Failed to send AI chat response: {}", e);
         }
     }
-    String::new()
 }
 
 async fn handle_carimusic(ctx: &Context, msg: &Message, query: &str) -> String {
@@ -198,7 +204,7 @@ pub async fn handle_message(ctx: Context, msg: Message) {
             if arg.is_empty() {
                 reply(&ctx, &msg, "❌ Pesan tidak boleh kosong!").await;
             } else {
-                handle_ask(&ctx, &msg, arg).await;
+                handle_chat(&ctx, &msg, arg).await;
             }
         }
         "carimusic" => {
@@ -212,7 +218,7 @@ pub async fn handle_message(ctx: Context, msg: Message) {
         // Not a known command — treat the whole message as an AI chat prompt
         // so mentions are interactive (e.g. "halo @Plana apa kabar").
         _ => {
-            handle_ask(&ctx, &msg, &rest).await;
+            handle_chat(&ctx, &msg, &rest).await;
         }
     }
 }

@@ -1,3 +1,7 @@
+pub mod chat;
+pub mod memory;
+pub mod tools;
+
 use crate::{config, log_err, log_warn};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -46,8 +50,54 @@ impl AIService {
         chunks
     }
 
-    fn format_response(response: &str) -> String {
+    pub fn format_response(response: &str) -> String {
         response.trim().replace("**", "").replace("***", "**")
+    }
+
+    /// Low-level Groq chat completion supporting tool-calling. `messages` is the
+    /// full OpenAI-style array; when `tools` is given the model may return
+    /// `tool_calls`. Returns the raw assistant `message` object (which contains
+    /// `content` and/or `tool_calls`).
+    pub async fn groq_chat(messages: &Value, tools: Option<&Value>) -> Result<Value, String> {
+        let api_key = config::groq_api_key();
+        if api_key.is_empty() {
+            return Err("GROQ_API_KEY not configured".into());
+        }
+        let client = http_client()?;
+        let mut body = json!({
+            "model": "llama-3.3-70b-versatile",
+            "messages": messages,
+            "max_tokens": 1024,
+            "temperature": 0.7,
+        });
+        if let Some(t) = tools {
+            body["tools"] = t.clone();
+            body["tool_choice"] = json!("auto");
+        }
+        let resp = client
+            .post("https://api.groq.com/openai/v1/chat/completions")
+            .header("Authorization", format!("Bearer {}", api_key))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Groq request failed: {}", e))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read Groq response: {}", e))?;
+        if !status.is_success() {
+            return Err(format!("Groq API error ({}): {}", status, text));
+        }
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| format!("JSON parse error: {}", e))?;
+        let msg = &v["choices"][0]["message"];
+        if msg.is_object() {
+            Ok(msg.clone())
+        } else {
+            Err(format!("Groq: unexpected response shape: {}", text))
+        }
     }
 
     async fn groq_request(prompt: &str) -> Result<String, String> {

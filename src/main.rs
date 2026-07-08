@@ -3,6 +3,7 @@ mod config;
 mod database;
 mod discord;
 mod handlers;
+mod rag;
 mod server;
 mod spotify;
 mod support;
@@ -27,6 +28,12 @@ async fn main() {
         std::process::exit(1);
     }
     log_info!("Database connected ({})", config::database_url());
+
+    if let Err(e) = database::discord::connect() {
+        log_err!("Discord AI database connection failed: {}", e);
+        std::process::exit(1);
+    }
+    log_info!("AI memory database connected ({})", config::discord_database_url());
 
     // `server::run()` uses a blocking `TcpListener::incoming()` accept loop, so
     // it must NOT share a task with the Discord gateway — otherwise it starves

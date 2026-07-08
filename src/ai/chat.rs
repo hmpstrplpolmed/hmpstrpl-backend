@@ -1,0 +1,189 @@
+//! Conversational AI with per-member memory and tool-calling.
+//!
+//! Flow: load history + persona → build messages → call Groq with tools →
+//! run any tool calls and feed results back → produce a final reply → persist
+//! the exchange → update the member's persona notes in the background.
+
+use crate::ai::{AIService, memory, tools};
+use crate::{log_err, log_info};
+use serde_json::{Value, json};
+use std::future::Future;
+
+/// Max rounds of tool-calling before we force a final answer, to bound cost.
+const MAX_TOOL_ROUNDS: usize = 4;
+
+/// Build the system prompt, injecting any persona notes we have on the member.
+fn system_prompt(username: &str, persona: Option<&str>) -> String {
+    let mut s = format!(
+        "Kamu adalah Nixie, asisten Discord yang ramah, natural, dan santai. \
+         Balas dalam Bahasa Indonesia yang enak dibaca — ringkas tapi membantu, \
+         boleh sedikit ekspresif. Kamu sedang mengobrol dengan member bernama '{}'. \
+         Gunakan tools yang tersedia bila perlu: cari lagu (search_music) atau \
+         cari info terkini di internet (web_search). Jangan mengarang fakta; \
+         kalau butuh data terbaru, pakai web_search.\n\
+         PENTING soal tools: kalau sebuah tool mengembalikan data (JSON), PERCAYAI \
+         dan pakai data itu sebagai fakta. JANGAN bilang 'tidak ditemukan' kalau \
+         tool sudah memberi hasil. Sajikan hasilnya dengan rapi (mis. judul, artis, \
+         durasi, link untuk lagu). Kalau tool mengembalikan {{\"error\": ...}}, baru \
+         sampaikan dengan sopan bahwa pencarian gagal.",
+        username
+    );
+    if let Some(p) = persona {
+        s.push_str(&format!(
+            "\n\nYang kamu ingat tentang '{}' dari obrolan sebelumnya:\n{}",
+            username, p
+        ));
+    }
+    s
+}
+
+/// Run a fire-and-forget async task on its own runtime/thread. Works from both
+/// the gateway (multi-thread runtime) and the HTTP interactions path
+/// (current-thread runtime), where a plain `tokio::spawn` might not outlive the
+/// caller's `block_on`.
+fn spawn_detached<F>(fut: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(fut);
+        }
+    });
+}
+
+/// Handle one chat turn for a member and return the assistant's reply text.
+pub async fn chat(guild_id: &str, user_id: &str, username: &str, user_message: &str) -> String {
+    // Load memory off the async worker (blocking mysql driver).
+    let (history, persona) = {
+        let (g, u) = (guild_id.to_string(), user_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            (memory::load_history(&g, &u), memory::load_persona(&g, &u))
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None))
+    };
+
+    // Assemble the conversation.
+    let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
+    messages.push(json!({
+        "role": "system",
+        "content": system_prompt(username, persona.as_deref()),
+    }));
+    for turn in &history {
+        messages.push(json!({ "role": turn.role, "content": turn.content }));
+    }
+    messages.push(json!({ "role": "user", "content": user_message }));
+
+    let tool_specs = tools::specs();
+    let mut final_content = String::new();
+
+    for round in 0..MAX_TOOL_ROUNDS {
+        // On the last round, drop tools to force a text answer.
+        let use_tools = round < MAX_TOOL_ROUNDS - 1;
+        let msg = match AIService::groq_chat(
+            &Value::Array(messages.clone()),
+            if use_tools { Some(&tool_specs) } else { None },
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                log_err!("Groq chat failed: {}", e);
+                // Last-resort fallback: a plain single-shot request (Groq→Gemini).
+                let (_ok, resp) = AIService::send_request(user_message).await;
+                final_content = resp;
+                break;
+            }
+        };
+
+        let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if tool_calls.is_empty() {
+            final_content = msg["content"].as_str().unwrap_or("").to_string();
+            break;
+        }
+
+        // Keep the assistant message (with its tool_calls) in the transcript,
+        // then answer each call with a `tool` message.
+        messages.push(msg.clone());
+        for call in &tool_calls {
+            let id = call["id"].as_str().unwrap_or("");
+            let name = call["function"]["name"].as_str().unwrap_or("");
+            let args_str = call["function"]["arguments"].as_str().unwrap_or("{}");
+            let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+            log_info!("[AI tool] {} args={}", name, args_str);
+            let result = tools::dispatch(name, &args).await;
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "name": name,
+                "content": result,
+            }));
+        }
+    }
+
+    if final_content.trim().is_empty() {
+        final_content = "Hmm, aku belum bisa menjawab itu sekarang 😅".to_string();
+    }
+    let final_content = AIService::format_response(&final_content);
+
+    // Persist this exchange, then refresh the persona notes in the background.
+    {
+        let (g, u, name) = (
+            guild_id.to_string(),
+            user_id.to_string(),
+            username.to_string(),
+        );
+        let (um, ac) = (user_message.to_string(), final_content.clone());
+        let existing = persona.clone();
+        let _ = tokio::task::spawn_blocking({
+            let (g, u, um, ac) = (g.clone(), u.clone(), um.clone(), ac.clone());
+            move || {
+                memory::append_turn(&g, &u, "user", &um);
+                memory::append_turn(&g, &u, "assistant", &ac);
+            }
+        })
+        .await;
+        spawn_detached(update_persona(g, u, name, um, ac, existing));
+    }
+
+    final_content
+}
+
+/// Merge the latest exchange into the member's persona notes (background task).
+async fn update_persona(
+    guild_id: String,
+    user_id: String,
+    username: String,
+    user_message: String,
+    assistant_reply: String,
+    existing: Option<String>,
+) {
+    let prompt = format!(
+        "Perbarui catatan singkat tentang member Discord '{}'. Gabungkan catatan lama \
+         dengan info baru dari percakapan. Simpan HANYA fakta yang berguna & tahan lama \
+         (preferensi, minat, gaya bicara, hal penting). Maksimal 8 poin bullet, ringkas, \
+         Bahasa Indonesia. Keluarkan HANYA catatannya, tanpa basa-basi.\n\n\
+         Catatan lama:\n{}\n\nPercakapan baru:\nUser: {}\nAsisten: {}",
+        username,
+        existing.as_deref().unwrap_or("(belum ada)"),
+        user_message,
+        assistant_reply,
+    );
+    let (ok, notes) = AIService::send_request(&prompt).await;
+    if !ok {
+        return;
+    }
+    let notes = notes.trim();
+    if notes.is_empty() {
+        return;
+    }
+    let notes = notes.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        memory::save_persona(&guild_id, &user_id, &username, &notes)
+    })
+    .await;
+}

@@ -12,6 +12,8 @@ pub const HEADER_KAMPUS_USER: &str = "x-kampus-user";
 /// Resolved configuration.
 pub struct Config {
     pub database_url: String,
+    /// Separate database for Discord AI state (conversation memory + personas).
+    pub discord_database_url: String,
     pub bind_addr: String,
     pub api_base: String,
     pub expect_user_author: String,
@@ -40,6 +42,9 @@ fn cfg() -> &'static Config {
 
 pub fn database_url() -> &'static str {
     &cfg().database_url
+}
+pub fn discord_database_url() -> &'static str {
+    &cfg().discord_database_url
 }
 pub fn bind_addr() -> &'static str {
     &cfg().bind_addr
@@ -167,8 +172,28 @@ pub fn init() {
         )
     });
 
+    // Discord AI state lives in its own database. Prefer an explicit
+    // DISCORD_DATABASE_URL; otherwise reuse the main host/credentials with the
+    // DB_DATABASE_DISCORD schema (default: db_hmps_discord).
+    let discord_database_url = lookup(&env, "DISCORD_DATABASE_URL").unwrap_or_else(|| {
+        let host = get_str(&env, "DB_HOST", "127.0.0.1");
+        let port = get_str(&env, "DB_PORT", "3306");
+        let db = get_str(&env, "DB_DATABASE_DISCORD", "db_hmps_discord");
+        let user = get_str(&env, "DB_USERNAME", "root");
+        let pass = get_str(&env, "DB_PASSWORD", "");
+        format!(
+            "mysql://{}:{}@{}:{}/{}",
+            url_encode(&user),
+            url_encode(&pass),
+            host,
+            port,
+            db
+        )
+    });
+
     let config = Config {
         database_url,
+        discord_database_url,
         bind_addr: get_str(&env, "BIND_ADDR", "127.0.0.1:5000"),
         api_base: get_str(&env, "API_BASE", "/api/v1"),
         expect_user_author: get_str(&env, "API_USER_AUTHOR", ""),
