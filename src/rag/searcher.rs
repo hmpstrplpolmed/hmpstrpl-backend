@@ -117,7 +117,7 @@ async fn run_search(query: &str) -> Result<Vec<SearchResult>, String> {
 /// geo-wrong IP up front. Logs each attempt so failures are diagnosable.
 async fn fetch_body(host: &str, url: &str) -> Result<String, String> {
     let mut attempts: Vec<Option<IpAddr>> = vec![None];
-    if let Ok(ips) = dns::resolve_a(host) {
+    if let Ok(ips) = dns::resolve_a(host).await {
         attempts.extend(ips.into_iter().map(|ip| Some(IpAddr::V4(ip))));
     }
 
@@ -162,9 +162,18 @@ async fn fetch(ip: Option<IpAddr>, host: &str, url: &str) -> Result<(u16, String
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         )
         .header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8")
+        // Client hints a real Chrome 124 always sends; their absence is a strong
+        // bot signal to Cloudflare et al.
+        .header(
+            "sec-ch-ua",
+            "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"",
+        )
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Linux\"")
         .header("Sec-Fetch-Dest", "document")
         .header("Sec-Fetch-Mode", "navigate")
         .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-User", "?1")
         .header("Upgrade-Insecure-Requests", "1")
         .send()
         .await
