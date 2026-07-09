@@ -35,6 +35,9 @@ pub struct Config {
     pub spotify_client_id: String,
     pub spotify_client_secret: String,
     pub discord_public_key: String,
+    /// Paths to the `ocrs` model files used by the image-OCR tool.
+    pub ocr_detection_model: String,
+    pub ocr_recognition_model: String,
 }
 
 static CFG: OnceLock<Config> = OnceLock::new();
@@ -105,6 +108,12 @@ pub fn spotify_client_secret() -> &'static str {
 }
 pub fn discord_public_key() -> &'static str {
     &cfg().discord_public_key
+}
+pub fn ocr_detection_model() -> &'static str {
+    &cfg().ocr_detection_model
+}
+pub fn ocr_recognition_model() -> &'static str {
+    &cfg().ocr_recognition_model
 }
 
 // ---- loading ----------------------------------------------------------------
@@ -227,6 +236,12 @@ pub fn init() {
         spotify_client_id: get_str(&env, "SPOTIFY_CLIENT_ID", ""),
         spotify_client_secret: get_str(&env, "SPOTIFY_CLIENT_SECRET", ""),
         discord_public_key: get_str(&env, "DISCORD_PUBLIC_KEY", ""),
+        ocr_detection_model: get_str(&env, "OCR_DETECTION_MODEL", "models/text-detection.rten"),
+        ocr_recognition_model: get_str(
+            &env,
+            "OCR_RECOGNITION_MODEL",
+            "models/text-recognition.rten",
+        ),
     };
 
     let _ = CFG.set(config);

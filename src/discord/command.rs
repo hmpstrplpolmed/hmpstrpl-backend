@@ -150,31 +150,6 @@ async fn store_media(msg: &Message, media: &[MediaFile]) {
     .await;
 }
 
-/// Load the most recent stored attachments for this user+channel (within the
-/// context window) as vision-ready `MediaFile`s. Empty if none/expired.
-async fn recent_media(msg: &Message) -> Vec<MediaFile> {
-    let guild_id = msg
-        .guild_id
-        .map(|g| g.to_string())
-        .unwrap_or_else(|| "dm".into());
-    let user_id = msg.author.id.to_string();
-    let channel_id = msg.channel_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        crate::ai::attachments::recent(&guild_id, &user_id, &channel_id, 4)
-            .into_iter()
-            .filter_map(|a| {
-                crate::ai::attachments::read_bytes(&a.stored_path).map(|bytes| MediaFile {
-                    filename: a.filename,
-                    mime: a.mime_type,
-                    bytes,
-                })
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
-}
-
 /// Standard base64 encoding (no external crate).
 fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -201,7 +176,8 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 /// Natural conversation with per-member memory + tool-calling. Used for mentions
-/// so the bot "remembers" each member and can search music / the web on demand.
+/// so the bot "remembers" each member, can search music / the web, and read a
+/// PDF/image the user recently uploaded (via the read_pdf/read_image tools).
 async fn handle_chat(ctx: &Context, msg: &Message, prompt: &str) {
     let _typing = msg.channel_id.start_typing(&ctx.http);
     let guild_id = msg
@@ -209,9 +185,11 @@ async fn handle_chat(ctx: &Context, msg: &Message, prompt: &str) {
         .map(|g| g.to_string())
         .unwrap_or_else(|| "dm".into());
     let user_id = msg.author.id.to_string();
+    let channel_id = msg.channel_id.to_string();
     let username = msg.author.name.clone();
 
-    let reply_text = crate::ai::chat::chat(&guild_id, &user_id, &username, prompt).await;
+    let reply_text =
+        crate::ai::chat::chat(&guild_id, &user_id, &channel_id, &username, prompt).await;
 
     let chunks = AIService::split_long_message(&reply_text);
     for (i, chunk) in chunks.iter().enumerate() {
@@ -221,25 +199,6 @@ async fn handle_chat(ctx: &Context, msg: &Message, prompt: &str) {
         if let Err(e) = msg.channel_id.say(&ctx.http, chunk).await {
             log_err!("Failed to send AI chat response: {}", e);
         }
-    }
-}
-
-/// Chat entrypoint that first checks for a file the user uploaded recently in
-/// this channel. If one exists (within the context window), the question is
-/// answered by the vision model using that file as context — so a follow-up like
-/// "coba buat implementasinya" still refers to the earlier PDF/image. Otherwise
-/// it falls back to the normal text tool-calling chat.
-async fn handle_chat_with_context(ctx: &Context, msg: &Message, prompt: &str) {
-    let media = recent_media(msg).await;
-    if !media.is_empty() {
-        log_info!(
-            "[Vision] reusing {} stored file(s) as context for {}",
-            media.len(),
-            msg.author.name
-        );
-        handle_vision(ctx, msg, prompt, media).await;
-    } else {
-        handle_chat(ctx, msg, prompt).await;
     }
 }
 
@@ -414,7 +373,7 @@ pub async fn handle_message(ctx: Context, msg: Message) {
             if arg.is_empty() {
                 reply(&ctx, &msg, "❌ Pesan tidak boleh kosong!").await;
             } else {
-                handle_chat_with_context(&ctx, &msg, arg).await;
+                handle_chat(&ctx, &msg, arg).await;
             }
         }
         "carimusic" => {
@@ -426,10 +385,10 @@ pub async fn handle_message(ctx: Context, msg: Message) {
             }
         }
         // Not a known command — treat the whole message as an AI chat prompt
-        // so mentions are interactive (e.g. "halo @Plana apa kabar"). Reuses a
-        // recently-uploaded file as context when present.
+        // so mentions are interactive (e.g. "halo @Plana apa kabar"). The chat
+        // path reads a recently-uploaded PDF/image via tools when relevant.
         _ => {
-            handle_chat_with_context(&ctx, &msg, &rest).await;
+            handle_chat(&ctx, &msg, &rest).await;
         }
     }
 }

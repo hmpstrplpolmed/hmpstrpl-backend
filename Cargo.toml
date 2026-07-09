@@ -22,6 +22,15 @@ hex = "0.4"
 # rate limits) which are otherwise silent. Controlled via RUST_LOG.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# --- RAG file tools (all pure-Rust, no C deps → keeps the musl static build) ---
+# PDF text/table extraction so the bot can read uploaded PDFs.
+pdfsink-rs = "0.2"
+# Local OCR (text detection + recognition) so images can be read into text
+# without needing a multimodal model. Needs the `.rten` model files at runtime.
+ocrs = "0.12"
+rten = "0.24"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+
 # Live, manually-run test for the RAG web search. Not built by `cargo build`;
 # run with: cargo run --example rag_test -- "your query"
 [[example]]

@@ -4,7 +4,7 @@
 //! run any tool calls and feed results back → produce a final reply → persist
 //! the exchange → update the member's persona notes in the background.
 
-use crate::ai::{AIService, memory, tools};
+use crate::ai::{AIService, attachments, memory, tools};
 use crate::{log_err, log_info, log_warn};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -12,27 +12,38 @@ use std::future::Future;
 /// Max rounds of tool-calling before we force a final answer, to bound cost.
 const MAX_TOOL_ROUNDS: usize = 4;
 
-/// Build the system prompt, injecting any persona notes we have on the member.
-fn system_prompt(username: &str, persona: Option<&str>) -> String {
+/// Build the system prompt, injecting any persona notes we have on the member
+/// and a note about any file the user has recently uploaded.
+fn system_prompt(username: &str, persona: Option<&str>, attachments: &[String]) -> String {
     let mut s = format!(
         "Kamu adalah Nixie, asisten Discord yang ramah, natural, dan santai. \
          Saat ini {now} (waktu Indonesia Barat). Pakai ini kalau user bertanya \
          tanggal/hari/jam sekarang; JANGAN mengarang tanggal lain. \
          Balas dalam Bahasa Indonesia yang enak dibaca — ringkas tapi membantu, \
          boleh sedikit ekspresif. Kamu sedang mengobrol dengan member bernama '{}'. \
-         Gunakan tools yang tersedia bila perlu: cari lagu (search_music) atau \
-         cari info terkini di internet (web_search). Jangan mengarang fakta; \
-         kalau butuh data terbaru, pakai web_search.\n\
+         Gunakan tools yang tersedia bila perlu: cari lagu (search_music), \
+         cari info terkini di internet (web_search), baca isi PDF yang dikirim \
+         user (read_pdf), atau baca teks di gambar yang dikirim user (read_image). \
+         Jangan mengarang fakta; kalau butuh data terbaru, pakai web_search.\n\
          PENTING soal tools: kalau sebuah tool mengembalikan data (JSON), PERCAYAI \
          dan pakai data itu sebagai fakta. JANGAN bilang 'tidak ditemukan' kalau \
          tool sudah memberi hasil. Sajikan hasilnya dengan rapi (mis. judul, artis, \
          durasi, link untuk lagu). Untuk web_search: rangkum jawaban dari field \
          'content'/'snippet' hasil pencarian, jawab langsung ke pertanyaan user, \
-         lalu sebutkan sumbernya (url) di akhir. Kalau tool mengembalikan \
-         {{\"error\": ...}}, baru sampaikan dengan sopan bahwa pencarian gagal.",
+         lalu sebutkan sumbernya (url) di akhir. Untuk read_pdf/read_image: pakai \
+         teks di field 'content' sebagai isi file untuk menjawab. Kalau tool \
+         mengembalikan {{\"error\": ...}}, baru sampaikan dengan sopan bahwa gagal.",
         username,
         now = crate::ai::now_wib()
     );
+    if !attachments.is_empty() {
+        s.push_str(&format!(
+            "\n\nUser baru saja mengirim file: {}. Kalau pertanyaannya menyangkut \
+             file itu, WAJIB panggil tool read_pdf (untuk PDF) atau read_image \
+             (untuk gambar) dulu untuk membaca isinya, jangan menebak.",
+            attachments.join(", ")
+        ));
+    }
     if let Some(p) = persona {
         s.push_str(&format!(
             "\n\nYang kamu ingat tentang '{}' dari obrolan sebelumnya:\n{}",
@@ -87,22 +98,46 @@ fn fallback_prompt(messages: &[Value]) -> String {
 }
 
 /// Handle one chat turn for a member and return the assistant's reply text.
-pub async fn chat(guild_id: &str, user_id: &str, username: &str, user_message: &str) -> String {
-    // Load memory off the async worker (blocking mysql driver).
-    let (history, persona) = {
-        let (g, u) = (guild_id.to_string(), user_id.to_string());
+pub async fn chat(
+    guild_id: &str,
+    user_id: &str,
+    channel_id: &str,
+    username: &str,
+    user_message: &str,
+) -> String {
+    // Load memory + any recent uploads off the async worker (blocking drivers).
+    let (history, persona, attachments) = {
+        let (g, u, c) = (
+            guild_id.to_string(),
+            user_id.to_string(),
+            channel_id.to_string(),
+        );
         tokio::task::spawn_blocking(move || {
-            (memory::load_history(&g, &u), memory::load_persona(&g, &u))
+            (
+                memory::load_history(&g, &u),
+                memory::load_persona(&g, &u),
+                attachments::recent(&g, &u, &c, 4),
+            )
         })
         .await
-        .unwrap_or_else(|_| (Vec::new(), None))
+        .unwrap_or_else(|_| (Vec::new(), None, Vec::new()))
     };
+
+    // Context for the file tools (read_pdf/read_image), plus a human list for the
+    // system prompt so the model knows a file is available.
+    let tool_ctx = tools::ToolContext {
+        attachments: attachments.clone(),
+    };
+    let attachment_names: Vec<String> = attachments
+        .iter()
+        .map(|a| format!("{} ({})", a.filename, a.mime_type))
+        .collect();
 
     // Assemble the conversation.
     let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
-        "content": system_prompt(username, persona.as_deref()),
+        "content": system_prompt(username, persona.as_deref(), &attachment_names),
     }));
     for turn in &history {
         messages.push(json!({ "role": turn.role, "content": turn.content }));
@@ -164,7 +199,7 @@ pub async fn chat(guild_id: &str, user_id: &str, username: &str, user_message: &
             let args_str = call["function"]["arguments"].as_str().unwrap_or("{}");
             let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
             log_info!("[AI tool] {} args={}", name, args_str);
-            let result = tools::dispatch(name, &args).await;
+            let result = tools::dispatch(name, &args, &tool_ctx).await;
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": id,

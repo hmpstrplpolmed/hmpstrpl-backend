@@ -1,5 +1,6 @@
 pub mod attachments;
 pub mod chat;
+pub mod extract;
 pub mod memory;
 pub mod tools;
 
