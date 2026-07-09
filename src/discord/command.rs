@@ -29,14 +29,11 @@ fn help_text(bot_name: &str) -> String {
 
 /// Answer a message that has image attachments using the vision model. The
 /// exchange is saved to memory so later text chats stay coherent.
-async fn handle_vision(ctx: &Context, msg: &Message, prompt: &str, images: Vec<(String, String)>) {
+async fn handle_vision(ctx: &Context, msg: &Message, prompt: &str, media: Vec<MediaFile>) {
     let _typing = msg.channel_id.start_typing(&ctx.http);
-    log_info!(
-        "[Vision] {} image(s) from {}",
-        images.len(),
-        msg.author.name
-    );
-    let (_ok, answer) = AIService::vision(prompt, &images).await;
+    log_info!("[Vision] {} file(s) from {}", media.len(), msg.author.name);
+    let inline: Vec<(String, String)> = media.iter().map(MediaFile::as_inline).collect();
+    let (_ok, answer) = AIService::vision(prompt, &inline).await;
 
     let chunks = AIService::split_long_message(&answer);
     for (i, chunk) in chunks.iter().enumerate() {
@@ -54,7 +51,7 @@ async fn handle_vision(ctx: &Context, msg: &Message, prompt: &str, images: Vec<(
         .map(|g| g.to_string())
         .unwrap_or_else(|| "dm".into());
     let user_id = msg.author.id.to_string();
-    let user_note = format!("[mengirim {} gambar] {}", images.len(), prompt);
+    let user_note = format!("[mengirim {} lampiran] {}", media.len(), prompt);
     let _ = tokio::task::spawn_blocking(move || {
         crate::ai::memory::append_turn(&guild_id, &user_id, "user", &user_note);
         crate::ai::memory::append_turn(&guild_id, &user_id, "assistant", &answer);
@@ -62,34 +59,56 @@ async fn handle_vision(ctx: &Context, msg: &Message, prompt: &str, images: Vec<(
     .await;
 }
 
-/// Download the message's image attachments as `(mime_type, base64)` pairs
-/// (capped, to bound payload size).
-async fn collect_image_attachments(msg: &Message) -> Vec<(String, String)> {
+/// A downloaded attachment kept in memory: raw bytes (for storing to disk) plus
+/// the metadata the vision model and DB need.
+struct MediaFile {
+    filename: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+impl MediaFile {
+    /// `(mime_type, base64)` pair as the vision model expects.
+    fn as_inline(&self) -> (String, String) {
+        (self.mime.clone(), base64_encode(&self.bytes))
+    }
+}
+
+/// Download the message's supported attachments (images + PDFs), capped to bound
+/// payload size. PDFs are read by the multimodal model just like images.
+async fn collect_media_attachments(msg: &Message) -> Vec<MediaFile> {
     let mut out = Vec::new();
     for att in &msg.attachments {
-        let is_image = att
-            .content_type
-            .as_deref()
-            .map(|c| c.starts_with("image/"))
-            .unwrap_or(false)
+        let ext = att
+            .filename
+            .rsplit('.')
+            .next()
+            .map(|e| e.to_ascii_lowercase());
+        let ct = att.content_type.as_deref().unwrap_or("");
+        let is_image = ct.starts_with("image/")
             || matches!(
-                att.filename
-                    .rsplit('.')
-                    .next()
-                    .map(|e| e.to_ascii_lowercase())
-                    .as_deref(),
+                ext.as_deref(),
                 Some("png" | "jpg" | "jpeg" | "gif" | "webp")
             );
-        if !is_image {
+        let is_pdf = ct.starts_with("application/pdf") || ext.as_deref() == Some("pdf");
+        if !is_image && !is_pdf {
             continue;
         }
         match att.download().await {
             Ok(bytes) => {
-                let mime = att
-                    .content_type
-                    .clone()
-                    .unwrap_or_else(|| "image/png".to_string());
-                out.push((mime, base64_encode(&bytes)));
+                let mime = att.content_type.clone().unwrap_or_else(|| {
+                    if is_pdf {
+                        "application/pdf"
+                    } else {
+                        "image/png"
+                    }
+                    .to_string()
+                });
+                out.push(MediaFile {
+                    filename: att.filename.clone(),
+                    mime,
+                    bytes,
+                });
             }
             Err(e) => log_err!("Failed to download attachment {}: {}", att.filename, e),
         }
@@ -98,6 +117,62 @@ async fn collect_image_attachments(msg: &Message) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Persist freshly-uploaded attachments to disk + DB (off the async worker) so a
+/// later mention in the same channel can reuse them as context.
+async fn store_media(msg: &Message, media: &[MediaFile]) {
+    let guild_id = msg
+        .guild_id
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "dm".into());
+    let user_id = msg.author.id.to_string();
+    let channel_id = msg.channel_id.to_string();
+    let message_id = msg.id.to_string();
+    // Clone the little bits we need into an owned payload for the blocking task.
+    let files: Vec<(String, String, Vec<u8>)> = media
+        .iter()
+        .map(|m| (m.filename.clone(), m.mime.clone(), m.bytes.clone()))
+        .collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (filename, mime, bytes) in &files {
+            crate::ai::attachments::save(
+                &guild_id,
+                &user_id,
+                &channel_id,
+                &message_id,
+                filename,
+                mime,
+                bytes,
+            );
+        }
+    })
+    .await;
+}
+
+/// Load the most recent stored attachments for this user+channel (within the
+/// context window) as vision-ready `MediaFile`s. Empty if none/expired.
+async fn recent_media(msg: &Message) -> Vec<MediaFile> {
+    let guild_id = msg
+        .guild_id
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "dm".into());
+    let user_id = msg.author.id.to_string();
+    let channel_id = msg.channel_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::ai::attachments::recent(&guild_id, &user_id, &channel_id, 4)
+            .into_iter()
+            .filter_map(|a| {
+                crate::ai::attachments::read_bytes(&a.stored_path).map(|bytes| MediaFile {
+                    filename: a.filename,
+                    mime: a.mime_type,
+                    bytes,
+                })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Standard base64 encoding (no external crate).
@@ -146,6 +221,25 @@ async fn handle_chat(ctx: &Context, msg: &Message, prompt: &str) {
         if let Err(e) = msg.channel_id.say(&ctx.http, chunk).await {
             log_err!("Failed to send AI chat response: {}", e);
         }
+    }
+}
+
+/// Chat entrypoint that first checks for a file the user uploaded recently in
+/// this channel. If one exists (within the context window), the question is
+/// answered by the vision model using that file as context — so a follow-up like
+/// "coba buat implementasinya" still refers to the earlier PDF/image. Otherwise
+/// it falls back to the normal text tool-calling chat.
+async fn handle_chat_with_context(ctx: &Context, msg: &Message, prompt: &str) {
+    let media = recent_media(msg).await;
+    if !media.is_empty() {
+        log_info!(
+            "[Vision] reusing {} stored file(s) as context for {}",
+            media.len(),
+            msg.author.name
+        );
+        handle_vision(ctx, msg, prompt, media).await;
+    } else {
+        handle_chat(ctx, msg, prompt).await;
     }
 }
 
@@ -239,17 +333,19 @@ pub async fn handle_message(ctx: Context, msg: Message) {
 
     let rest = strip_mention(&msg.content, bot_id);
 
-    // If the message carries image attachments, solve it with the vision model
-    // (Gemma/Gemini) instead of the text tool-calling chat.
+    // If the message carries image/PDF attachments, solve it with the vision
+    // model (Gemma/Gemini) instead of the text tool-calling chat. The files are
+    // also stored (disk + DB) so a follow-up mention can reuse them as context.
     if !msg.attachments.is_empty() {
-        let images = collect_image_attachments(&msg).await;
-        if !images.is_empty() {
+        let media = collect_media_attachments(&msg).await;
+        if !media.is_empty() {
+            store_media(&msg, &media).await;
             let prompt = if rest.trim().is_empty() {
                 "Tolong jelaskan gambar/file ini.".to_string()
             } else {
                 rest.clone()
             };
-            handle_vision(&ctx, &msg, &prompt, images).await;
+            handle_vision(&ctx, &msg, &prompt, media).await;
             return;
         }
     }
@@ -318,7 +414,7 @@ pub async fn handle_message(ctx: Context, msg: Message) {
             if arg.is_empty() {
                 reply(&ctx, &msg, "❌ Pesan tidak boleh kosong!").await;
             } else {
-                handle_chat(&ctx, &msg, arg).await;
+                handle_chat_with_context(&ctx, &msg, arg).await;
             }
         }
         "carimusic" => {
@@ -330,9 +426,10 @@ pub async fn handle_message(ctx: Context, msg: Message) {
             }
         }
         // Not a known command — treat the whole message as an AI chat prompt
-        // so mentions are interactive (e.g. "halo @Plana apa kabar").
+        // so mentions are interactive (e.g. "halo @Plana apa kabar"). Reuses a
+        // recently-uploaded file as context when present.
         _ => {
-            handle_chat(&ctx, &msg, &rest).await;
+            handle_chat_with_context(&ctx, &msg, &rest).await;
         }
     }
 }

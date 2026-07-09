@@ -25,7 +25,13 @@ pub struct Config {
     pub discord_token: String,
     pub app_discord_id: String,
     pub groq_api_key: String,
+    /// Second Groq key, tried when the first is rate-limited/exhausted.
+    pub groq_api_key_2: String,
     pub gemini_api_key: String,
+    /// Additional Gemini/Gemma keys (same Google API), tried in turn when the
+    /// earlier ones are rate-limited/exhausted.
+    pub gemini_api_key_2: String,
+    pub gemini_api_key_3: String,
     pub spotify_client_id: String,
     pub spotify_client_secret: String,
     pub discord_public_key: String,
@@ -79,8 +85,17 @@ pub fn app_discord_id() -> &'static str {
 pub fn groq_api_key() -> &'static str {
     &cfg().groq_api_key
 }
+pub fn groq_api_key_2() -> &'static str {
+    &cfg().groq_api_key_2
+}
 pub fn gemini_api_key() -> &'static str {
     &cfg().gemini_api_key
+}
+pub fn gemini_api_key_2() -> &'static str {
+    &cfg().gemini_api_key_2
+}
+pub fn gemini_api_key_3() -> &'static str {
+    &cfg().gemini_api_key_3
 }
 pub fn spotify_client_id() -> &'static str {
     &cfg().spotify_client_id
@@ -205,7 +220,10 @@ pub fn init() {
         discord_token: get_str(&env, "DISCORD_TOKEN", ""),
         app_discord_id: get_str(&env, "APP_DISCORD_ID", ""),
         groq_api_key: get_str(&env, "GROQ_API_KEY", ""),
+        groq_api_key_2: get_str(&env, "GROQ_API_KEY_2", ""),
         gemini_api_key: get_str(&env, "GEMINI_API_KEY", ""),
+        gemini_api_key_2: get_str(&env, "GEMINI_API_KEY_2", ""),
+        gemini_api_key_3: get_str(&env, "GEMINI_API_KEY_3", ""),
         spotify_client_id: get_str(&env, "SPOTIFY_CLIENT_ID", ""),
         spotify_client_secret: get_str(&env, "SPOTIFY_CLIENT_SECRET", ""),
         discord_public_key: get_str(&env, "DISCORD_PUBLIC_KEY", ""),

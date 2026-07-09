@@ -16,6 +16,8 @@ const MAX_TOOL_ROUNDS: usize = 4;
 fn system_prompt(username: &str, persona: Option<&str>) -> String {
     let mut s = format!(
         "Kamu adalah Nixie, asisten Discord yang ramah, natural, dan santai. \
+         Saat ini {now} (waktu Indonesia Barat). Pakai ini kalau user bertanya \
+         tanggal/hari/jam sekarang; JANGAN mengarang tanggal lain. \
          Balas dalam Bahasa Indonesia yang enak dibaca — ringkas tapi membantu, \
          boleh sedikit ekspresif. Kamu sedang mengobrol dengan member bernama '{}'. \
          Gunakan tools yang tersedia bila perlu: cari lagu (search_music) atau \
@@ -28,7 +30,8 @@ fn system_prompt(username: &str, persona: Option<&str>) -> String {
          'content'/'snippet' hasil pencarian, jawab langsung ke pertanyaan user, \
          lalu sebutkan sumbernya (url) di akhir. Kalau tool mengembalikan \
          {{\"error\": ...}}, baru sampaikan dengan sopan bahwa pencarian gagal.",
-        username
+        username,
+        now = crate::ai::now_wib()
     );
     if let Some(p) = persona {
         s.push_str(&format!(
@@ -55,6 +58,32 @@ where
             rt.block_on(fut);
         }
     });
+}
+
+/// Flatten the OpenAI-style `messages` array into a single prompt for the
+/// single-shot fallback, so a fallback provider (Gemini) still sees the system
+/// persona, prior turns, and any tool results — i.e. the full context.
+fn fallback_prompt(messages: &[Value]) -> String {
+    let mut s = String::new();
+    for m in messages {
+        let content = m["content"].as_str().unwrap_or("").trim();
+        if content.is_empty() {
+            continue; // skip tool-call-only assistant messages (no text body)
+        }
+        let label = match m["role"].as_str().unwrap_or("") {
+            "system" => "Instruksi",
+            "user" => "User",
+            "assistant" => "Nixie",
+            "tool" => "Hasil pencarian/tool",
+            other => other,
+        };
+        s.push_str(label);
+        s.push_str(":\n");
+        s.push_str(content);
+        s.push_str("\n\n");
+    }
+    s.push_str("Balas sebagai Nixie, langsung ke pesan terakhir user:");
+    s
 }
 
 /// Handle one chat turn for a member and return the assistant's reply text.
@@ -95,8 +124,10 @@ pub async fn chat(guild_id: &str, user_id: &str, username: &str, user_message: &
             Ok(m) => m,
             Err(e) => {
                 log_err!("Groq chat failed: {}", e);
-                // Last-resort fallback: a plain single-shot request (Groq→Gemini).
-                let (_ok, resp) = AIService::send_request(user_message).await;
+                // Last-resort fallback (Groq rate-limited → Gemini). Pass the WHOLE
+                // conversation so Gemini keeps the context, not just the bare last
+                // message.
+                let (_ok, resp) = AIService::send_request(&fallback_prompt(&messages)).await;
                 final_content = resp;
                 break;
             }
@@ -143,6 +174,10 @@ pub async fn chat(guild_id: &str, user_id: &str, username: &str, user_message: &
         }
     }
 
+    // Safety net: strip any tool-call fragment the model narrated instead of
+    // emitting structurally (so `<function/web_search={…}>` never reaches the
+    // user), then fall back to a friendly message if nothing readable is left.
+    final_content = crate::ai::strip_tool_artifacts(&final_content, tools::TOOL_NAMES);
     if final_content.trim().is_empty() {
         final_content = "Hmm, aku belum bisa menjawab itu sekarang 😅".to_string();
     }

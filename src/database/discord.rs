@@ -72,6 +72,25 @@ pub fn connect() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     )?;
 
+    // Uploaded attachments (images/PDFs). The bytes live on disk under the app
+    // storage dir; this table only tracks metadata + the stored path so a later
+    // mention in the same channel can reuse the file as context.
+    conn.query_drop(
+        "CREATE TABLE IF NOT EXISTS ai_attachments (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            guild_id VARCHAR(32) NOT NULL,
+            user_id VARCHAR(32) NOT NULL,
+            channel_id VARCHAR(32) NOT NULL,
+            message_id VARCHAR(32) DEFAULT NULL,
+            filename VARCHAR(255) NOT NULL,
+            mime_type VARCHAR(128) NOT NULL,
+            stored_path VARCHAR(512) NOT NULL,
+            size_bytes BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_att (guild_id, user_id, channel_id, id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    )?;
+
     POOL.set(pool)
         .map_err(|_| "discord database pool already initialized")?;
     Ok(())

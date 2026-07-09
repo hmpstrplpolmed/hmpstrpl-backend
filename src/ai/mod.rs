@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod chat;
 pub mod memory;
 pub mod tools;
@@ -13,6 +14,98 @@ const AI_TIMEOUT: Duration = Duration::from_secs(30);
 /// Multimodal model for image/file attachments (primary), with a Gemini fallback.
 const GEMMA_VISION_MODEL: &str = "gemma-4-31b-it";
 const GEMINI_VISION_MODEL: &str = "gemini-2.5-flash";
+
+/// Text-generation fallback chain, in priority order:
+///   1–2. Groq `llama-3.3-70b-versatile` — key #1 then key #2 (tool-capable)
+///   3.   Gemini `gemini-2.5-flash`
+///   4.   Gemma `gemma-4-31b-it`
+///   5–6. Groq `llama-3.1-8b-instant` — key #1 then key #2
+const GROQ_PRIMARY_MODEL: &str = "llama-3.3-70b-versatile";
+const GROQ_FAST_MODEL: &str = "llama-3.1-8b-instant";
+const GEMINI_TEXT_MODEL: &str = "gemini-2.5-flash";
+const GEMMA_TEXT_MODEL: &str = "gemma-4-31b-it";
+
+/// Configured Groq API keys in priority order, skipping any that are empty.
+fn groq_keys() -> Vec<&'static str> {
+    [config::groq_api_key(), config::groq_api_key_2()]
+        .into_iter()
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// Configured Gemini/Gemma API keys in priority order (same Google API),
+/// skipping any that are empty.
+fn gemini_keys() -> Vec<&'static str> {
+    [
+        config::gemini_api_key(),
+        config::gemini_api_key_2(),
+        config::gemini_api_key_3(),
+    ]
+    .into_iter()
+    .filter(|k| !k.is_empty())
+    .collect()
+}
+
+/// Current date & time in WIB (Asia/Jakarta, UTC+7) as a human string like
+/// `Kamis, 9 Juli 2026, 12.56 WIB`. Computed from the system clock without any
+/// date crate (keeps the static-musl build dependency-light). WIB has no DST, so
+/// a fixed +7h offset is exact.
+pub fn now_wib() -> String {
+    const WIB_OFFSET: i64 = 7 * 3600;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + WIB_OFFSET;
+
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    let (hh, mm) = (tod / 3600, (tod % 3600) / 60);
+
+    // Weekday: Unix day 0 (1970-01-01) was a Thursday. 0 = Minggu (Sunday).
+    const HARI: [&str; 7] = [
+        "Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu",
+    ];
+    let hari = HARI[((days + 4).rem_euclid(7)) as usize];
+
+    // Civil date from days since epoch (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    const BULAN: [&str; 12] = [
+        "Januari",
+        "Februari",
+        "Maret",
+        "April",
+        "Mei",
+        "Juni",
+        "Juli",
+        "Agustus",
+        "September",
+        "Oktober",
+        "November",
+        "Desember",
+    ];
+    format!(
+        "{}, {} {} {}, {:02}.{:02} WIB",
+        hari,
+        day,
+        BULAN[(month - 1) as usize],
+        year,
+        hh,
+        mm
+    )
+}
 
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -83,26 +176,119 @@ fn recover_tool_call(failed: &str) -> Option<Value> {
 }
 
 /// Detect a tool call that llama emitted as plain **content** instead of a
-/// structured `tool_calls` (e.g. `<web_search>{"query":"x"}</web_search>` or
-/// `<function=web_search {…}>`). Only recognises the given known tool names.
-/// Returns a synthesized assistant message, or `None` if the text is a normal
-/// reply.
+/// structured `tool_calls`. Covers every malformed shape we've seen it produce:
+///   * `<function=web_search {…}>`
+///   * `<function=web_search>{…}</function>`
+///   * `<function/web_search={…}></function>`
+///   * `<web_search>{…}</web_search>`
+///   * bare `web_search({…})` / `web_search {…}`
+/// Only recognises the given known tool names. Returns a synthesized assistant
+/// message, or `None` if the text is a normal reply.
 pub fn recover_inline_tool_call(text: &str, tool_names: &[&str]) -> Option<Value> {
-    // `<function=NAME …{json}…>` form.
-    if text.contains("<function=") {
-        if let Some(v) = recover_tool_call(text) {
-            return Some(v);
-        }
+    // Cheap gate: a normal reply won't carry a tool-call marker. This avoids
+    // treating a message that merely *mentions* a tool name as a call.
+    let has_marker = text.contains("<function")
+        || tool_names.iter().any(|n| {
+            text.contains(&format!("<{}", n))
+                || text.contains(&format!("{}=", n))
+                || text.contains(&format!("{}(", n))
+                || text.contains(&format!("\"{}\"", n))
+        });
+    if !has_marker {
+        return None;
     }
-    // `<NAME …>{json}…` form, tag named after the tool itself.
+
+    // Locate the earliest known tool name, then take the first JSON object that
+    // follows it — independent of the exact tag syntax wrapping it.
+    let (name_pos, name) = tool_names
+        .iter()
+        .filter_map(|n| text.find(n).map(|pos| (pos, *n)))
+        .min_by_key(|(pos, _)| *pos)?;
+    let args = first_json_object(&text[name_pos..])?;
+    Some(synth_tool_msg(name, &args))
+}
+
+/// Remove any leftover inline tool-call artifact from text meant for the user,
+/// e.g. a stray `<function/web_search={…}></function>` the model narrated. Only
+/// touches recognised tool-call fragments; ordinary `<...>` text is left alone.
+pub fn strip_tool_artifacts(text: &str, tool_names: &[&str]) -> String {
+    let mut out = text.to_string();
+    // Drop `<function…>` … optional `</function>` wrappers.
+    strip_tag_family(&mut out, "<function", "</function>");
+    // Drop `<tool>…</tool>` / self-closing tool-named tags.
     for name in tool_names {
-        if let Some(pos) = text.find(&format!("<{}", name)) {
-            if let Some(args) = first_json_object(&text[pos..]) {
-                return Some(synth_tool_msg(name, &args));
+        strip_tag_family(&mut out, &format!("<{}", name), &format!("</{}>", name));
+    }
+    // Collapse whitespace left behind so we don't ship blank lines.
+    out.trim().to_string()
+}
+
+/// Strip a model's exposed chain-of-thought from a user-facing reply. Removes
+/// `<think>…</think>` / `<thinking>…</thinking>` blocks (some vision/reasoning
+/// models emit them), and — if the reply is dominated by reasoning scaffolding
+/// like `Draft 1:` / `Draft 2 (Better):` — keeps only the last drafted answer.
+pub fn strip_reasoning(text: &str) -> String {
+    let mut out = text.to_string();
+    for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
+        strip_paired(&mut out, open, close);
+    }
+    // If the model laid out labelled drafts, the real answer is the last one.
+    // Match a line starting with "Draft <n>" (optionally "(…)") then ':'.
+    if let Some(answer) = last_draft(&out) {
+        return answer;
+    }
+    out.trim().to_string()
+}
+
+/// Return the text after the final `Draft N:` / `Draft N (label):` marker, if
+/// the reply contains any such markers (case-insensitive on "draft").
+fn last_draft(s: &str) -> Option<String> {
+    let lower = s.to_lowercase();
+    let mut from = 0usize;
+    let mut last: Option<usize> = None;
+    while let Some(rel) = lower[from..].find("draft ") {
+        let idx = from + rel;
+        // Require a ':' shortly after "Draft " to look like a label.
+        if let Some(colon_rel) = s[idx..].find(':') {
+            if colon_rel <= 24 {
+                last = Some(idx + colon_rel + 1);
             }
         }
+        from = idx + "draft ".len();
     }
-    None
+    last.map(|p| s[p..].trim().to_string())
+        .filter(|a| !a.is_empty())
+}
+
+/// Remove `open…close` spans (including their bodies), used for reasoning tags.
+fn strip_paired(s: &mut String, open: &str, close: &str) {
+    while let Some(start) = s.find(open) {
+        let end = match s[start..].find(close) {
+            Some(rel) => start + rel + close.len(),
+            None => s.len(), // unterminated: drop to the end
+        };
+        s.replace_range(start..end, "");
+    }
+}
+
+/// Remove every `open … >` span from `s`, extending through a matching close tag
+/// when one immediately follows.
+fn strip_tag_family(s: &mut String, open: &str, close: &str) {
+    while let Some(start) = s.find(open) {
+        // End of the opening tag.
+        let tag_end = match s[start..].find('>') {
+            Some(rel) => start + rel + 1,
+            None => s.len(),
+        };
+        // Consume a trailing close tag if it follows shortly after (a JSON body
+        // between open and close), but never swallow a large span of real text.
+        const MAX_BODY: usize = 512;
+        let end = match s[tag_end..].find(close) {
+            Some(rel) if rel <= MAX_BODY => tag_end + rel + close.len(),
+            _ => tag_end,
+        };
+        s.replace_range(start..end, "");
+    }
 }
 
 pub struct AIService;
@@ -143,16 +329,37 @@ impl AIService {
 
     /// Low-level Groq chat completion supporting tool-calling. `messages` is the
     /// full OpenAI-style array; when `tools` is given the model may return
-    /// `tool_calls`. Returns the raw assistant `message` object (which contains
-    /// `content` and/or `tool_calls`).
+    /// `tool_calls`. Tries the primary model against each configured Groq key in
+    /// order (key #1 → key #2), so a rate-limited key falls through to the next.
+    /// Returns the raw assistant `message` object (`content` and/or `tool_calls`).
     pub async fn groq_chat(messages: &Value, tools: Option<&Value>) -> Result<Value, String> {
-        let api_key = config::groq_api_key();
-        if api_key.is_empty() {
+        let keys = groq_keys();
+        if keys.is_empty() {
             return Err("GROQ_API_KEY not configured".into());
         }
+        let mut last_err = String::new();
+        for (i, key) in keys.iter().enumerate() {
+            match Self::groq_chat_once(messages, tools, GROQ_PRIMARY_MODEL, key).await {
+                Ok(msg) => return Ok(msg),
+                Err(e) => {
+                    log_warn!("Groq chat key #{} failed: {}", i + 1, e);
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// One Groq chat-completion attempt with an explicit model and API key.
+    async fn groq_chat_once(
+        messages: &Value,
+        tools: Option<&Value>,
+        model: &str,
+        api_key: &str,
+    ) -> Result<Value, String> {
         let client = http_client()?;
         let mut body = json!({
-            "model": "llama-3.3-70b-versatile",
+            "model": model,
             "messages": messages,
             "max_tokens": 1024,
             "temperature": 0.7,
@@ -200,17 +407,38 @@ impl AIService {
         }
     }
 
-    /// Multimodal generation via a Google `generateContent` model. `images` are
+    /// Multimodal generation via a Google `generateContent` model, trying every
+    /// configured Gemini/Gemma key in order until one succeeds. `images` are
     /// `(mime_type, base64_data)` pairs sent as `inline_data` parts.
     async fn gemini_generate(
         model: &str,
         prompt: &str,
         images: &[(String, String)],
     ) -> Result<String, String> {
-        let api_key = config::gemini_api_key();
-        if api_key.is_empty() {
+        let keys = gemini_keys();
+        if keys.is_empty() {
             return Err("GEMINI_API_KEY not configured".into());
         }
+        let mut last_err = String::new();
+        for (i, key) in keys.iter().enumerate() {
+            match Self::gemini_generate_once(model, prompt, images, key).await {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    log_warn!("{} key #{} failed: {}", model, i + 1, e);
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// One `generateContent` attempt against `model` with an explicit API key.
+    async fn gemini_generate_once(
+        model: &str,
+        prompt: &str,
+        images: &[(String, String)],
+        api_key: &str,
+    ) -> Result<String, String> {
         let client = http_client()?;
         let mut parts = vec![json!({ "text": prompt })];
         for (mime, data) in images {
@@ -259,45 +487,50 @@ impl AIService {
         }
     }
 
-    /// Answer a prompt about one or more images. Routes to Gemma
-    /// (`gemma-4-31b-it`) first, falling back to multimodal Gemini.
-    pub async fn vision(prompt: &str, images: &[(String, String)]) -> (bool, String) {
+    /// Answer a prompt about one or more attachments (images and/or PDFs).
+    /// Routes to Gemma (`gemma-4-31b-it`) first, falling back to multimodal
+    /// Gemini. Gemma only understands images, so when any attachment is a PDF (or
+    /// other document) we skip straight to Gemini, which reads documents.
+    pub async fn vision(prompt: &str, media: &[(String, String)]) -> (bool, String) {
         let guided = format!(
-            "Kamu Nixie, asisten Discord. Jawab natural, ringkas, dan ramah dalam \
-             Bahasa Indonesia. Hindari format bullet berlebihan.\n\n{}",
-            prompt
+            "Kamu Nixie, asisten Discord. Saat ini {now} (WIB). Jawab natural, \
+             ringkas, dan ramah dalam Bahasa Indonesia. Hindari format bullet berlebihan.\n\
+             PENTING: keluarkan HANYA jawaban final untuk user. JANGAN tampilkan \
+             proses berpikir, analisis, langkah-langkah, atau draf. Jangan pakai \
+             tag <think>/<thinking> atau label seperti 'Draft 1'. Langsung balas \
+             seolah sedang chat biasa.\n\n{}",
+            prompt,
+            now = now_wib()
         );
-        match Self::gemini_generate(GEMMA_VISION_MODEL, &guided, images).await {
-            Ok(resp) => (true, Self::format_response(&resp)),
-            Err(gemma_err) => {
-                log_warn!("Gemma vision failed, falling back to Gemini: {}", gemma_err);
-                match Self::gemini_generate(GEMINI_VISION_MODEL, &guided, images).await {
-                    Ok(resp) => (true, Self::format_response(&resp)),
-                    Err(gemini_err) => {
-                        log_err!(
-                            "Vision failed. Gemma: {} | Gemini: {}",
-                            gemma_err,
-                            gemini_err
-                        );
-                        (
-                            false,
-                            "❌ Maaf, aku gagal memproses gambar/file itu. Coba lagi nanti."
-                                .to_string(),
-                        )
-                    }
-                }
+        let clean = |resp: &str| Self::format_response(&strip_reasoning(resp));
+
+        // Gemma can't read non-image documents; only try it when everything is an
+        // image. PDFs (and anything non-image) go straight to Gemini.
+        let all_images = media.iter().all(|(mime, _)| mime.starts_with("image/"));
+        if all_images {
+            match Self::gemini_generate(GEMMA_VISION_MODEL, &guided, media).await {
+                Ok(resp) => return (true, clean(&resp)),
+                Err(e) => log_warn!("Gemma vision failed, falling back to Gemini: {}", e),
+            }
+        }
+
+        match Self::gemini_generate(GEMINI_VISION_MODEL, &guided, media).await {
+            Ok(resp) => (true, clean(&resp)),
+            Err(gemini_err) => {
+                log_err!("Vision failed on Gemini: {}", gemini_err);
+                (
+                    false,
+                    "❌ Maaf, aku gagal memproses gambar/file itu. Coba lagi nanti.".to_string(),
+                )
             }
         }
     }
 
-    async fn groq_request(prompt: &str) -> Result<String, String> {
-        let api_key = config::groq_api_key();
-        if api_key.is_empty() {
-            return Err("GROQ_API_KEY not configured".into());
-        }
+    /// One plain (no-tools) Groq text completion with an explicit model and key.
+    async fn groq_text(prompt: &str, model: &str, api_key: &str) -> Result<String, String> {
         let client = http_client()?;
         let body = json!({
-            "model": "llama-3.3-70b-versatile",
+            "model": model,
             "messages": [
                 {"role": "system", "content": "Kamu adalah asisten Discord yang membantu. Jawab dengan ramah dan ringkas dalam Bahasa Indonesia."},
                 {"role": "user", "content": prompt}
@@ -329,69 +562,133 @@ impl AIService {
             .ok_or_else(|| "Groq: No content in response".into())
     }
 
-    async fn gemini_request(prompt: &str) -> Result<String, String> {
-        let api_key = config::gemini_api_key();
-        if api_key.is_empty() {
-            return Err("GEMINI_API_KEY not configured".into());
-        }
-        let client = http_client()?;
-        let body = json!({
-            "contents": [{"parts": [{"text": prompt.trim()}]}]
-        });
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}",
-            api_key
-        );
-        let resp = client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Gemini request failed: {}", e))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read Gemini response: {}", e))?;
-        if !status.is_success() {
-            return Err(format!("Gemini API error ({}): {}", status, text));
-        }
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| format!("JSON parse error: {}", e))?;
-        if let Some(err_msg) = v["error"]["message"].as_str() {
-            return Err(err_msg.to_string());
-        }
-        v["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .map(|s| s.to_string())
-            .ok_or_else(|| "Gemini: No content in response".into())
-    }
-
+    /// Single-shot text generation walking the full fallback chain (see the
+    /// `GROQ_PRIMARY_MODEL` doc): Groq-70b (key1, key2) → Gemini → Gemma →
+    /// Groq-8b (key1, key2). Returns `(true, reply)` from the first provider that
+    /// answers, or `(false, apology)` if every provider failed.
     pub async fn send_request(prompt: &str) -> (bool, String) {
-        match Self::groq_request(prompt).await {
-            Ok(response) => (true, Self::format_response(&response)),
-            Err(groq_err) => {
-                log_warn!("Groq failed, falling back to Gemini: {}", groq_err);
-                match Self::gemini_request(prompt).await {
-                    Ok(response) => (true, Self::format_response(&response)),
-                    Err(gemini_err) => {
-                        log_err!(
-                            "Both AI services failed. Groq: {} | Gemini: {}",
-                            groq_err,
-                            gemini_err
-                        );
-                        (
-                            false,
-                            format!("❌ Maaf, layanan AI sedang bermasalah. Coba lagi nanti."),
-                        )
-                    }
-                }
+        let mut errors: Vec<String> = Vec::new();
+        let keys = groq_keys();
+
+        // 1–2: Groq primary (70b), each key.
+        for (i, key) in keys.iter().enumerate() {
+            match Self::groq_text(prompt, GROQ_PRIMARY_MODEL, key).await {
+                Ok(r) => return (true, Self::format_response(&r)),
+                Err(e) => errors.push(format!("groq-70b key#{}: {}", i + 1, e)),
             }
         }
+        // 3–4: Gemini, then Gemma (both via Google generateContent, text-only).
+        for model in [GEMINI_TEXT_MODEL, GEMMA_TEXT_MODEL] {
+            match Self::gemini_generate(model, prompt, &[]).await {
+                Ok(r) => return (true, Self::format_response(&strip_reasoning(&r))),
+                Err(e) => errors.push(format!("{}: {}", model, e)),
+            }
+        }
+        // 5–6: Groq fast (8b), each key.
+        for (i, key) in keys.iter().enumerate() {
+            match Self::groq_text(prompt, GROQ_FAST_MODEL, key).await {
+                Ok(r) => return (true, Self::format_response(&r)),
+                Err(e) => errors.push(format!("groq-8b key#{}: {}", i + 1, e)),
+            }
+        }
+
+        log_err!("All AI providers failed: {}", errors.join(" | "));
+        (
+            false,
+            "❌ Maaf, layanan AI sedang bermasalah. Coba lagi nanti.".to_string(),
+        )
     }
 
     pub fn split_long_message(content: &str) -> Vec<String> {
         Self::split_response(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAMES: &[&str] = &["search_music", "web_search"];
+
+    fn recovered_query(text: &str) -> Option<String> {
+        let v = recover_inline_tool_call(text, NAMES)?;
+        let args = v["tool_calls"][0]["function"]["arguments"].as_str()?;
+        let parsed: Value = serde_json::from_str(args).ok()?;
+        Some(parsed["query"].as_str()?.to_string())
+    }
+
+    #[test]
+    fn recovers_all_malformed_shapes() {
+        let cases = [
+            r#"<function/web_search={"query": "Re:Zero"}></function>"#,
+            r#"<function=web_search {"query": "Re:Zero"}>"#,
+            r#"<function=web_search>{"query": "Re:Zero"}</function>"#,
+            r#"<web_search>{"query": "Re:Zero"}</web_search>"#,
+            r#"web_search({"query": "Re:Zero"})"#,
+        ];
+        for c in cases {
+            assert_eq!(recovered_query(c).as_deref(), Some("Re:Zero"), "case: {c}");
+        }
+    }
+
+    #[test]
+    fn ignores_plain_reply() {
+        assert!(
+            recover_inline_tool_call("Aku bisa pakai web_search kalau perlu.", NAMES).is_none()
+        );
+        assert!(recover_inline_tool_call("Halo, apa kabar?", NAMES).is_none());
+    }
+
+    #[test]
+    fn strips_leaked_artifact() {
+        let leaked = r#"Oke sebentar <function/web_search={"query": "x"}></function> ya"#;
+        assert_eq!(strip_tool_artifacts(leaked, NAMES), "Oke sebentar  ya");
+    }
+
+    #[test]
+    fn strips_think_blocks() {
+        let t = "<think>user wants X, plan...</think>Halo! Ini jawabannya.";
+        assert_eq!(strip_reasoning(t), "Halo! Ini jawabannya.");
+    }
+
+    #[test]
+    fn keeps_last_draft_only() {
+        let t = "Analisis: bla bla.\nDraft 1 (Too formal): Halo saya...\n\
+                 Draft 2 (Better): Hehe, bukan Llama 3 biasa kok.";
+        assert_eq!(strip_reasoning(t), "Hehe, bukan Llama 3 biasa kok.");
+    }
+
+    #[test]
+    fn plain_reply_untouched_by_reasoning_strip() {
+        let t = "Hehe, bukan Llama 3 biasa kok. Ini Llama 3.3 70B.";
+        assert_eq!(strip_reasoning(t), t);
+    }
+
+    #[test]
+    fn now_wib_has_expected_shape() {
+        // Smoke test: real clock, so just assert the format/labels are sane.
+        let s = now_wib();
+        assert!(s.ends_with(" WIB"), "got: {s}");
+        assert!(s.contains(", "), "got: {s}");
+        // Contains a valid Indonesian month name.
+        assert!(
+            [
+                "Januari",
+                "Februari",
+                "Maret",
+                "April",
+                "Mei",
+                "Juni",
+                "Juli",
+                "Agustus",
+                "September",
+                "Oktober",
+                "November",
+                "Desember"
+            ]
+            .iter()
+            .any(|m| s.contains(m)),
+            "no month in: {s}"
+        );
     }
 }
