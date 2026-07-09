@@ -150,6 +150,149 @@ fn first_json_object(s: &str) -> Option<String> {
     None
 }
 
+/// If `s` starts with a tool `name` written as a paren call — `name("arg")`,
+/// `name('arg')`, `name(arg)`, or `name()` — return `(byte_index_just_past_the
+/// _closing_paren, inner_arg_text)`. Quote-aware so a `)` inside the argument
+/// doesn't end the call early. Returns `None` if `s` isn't such a call.
+fn paren_call_span(s: &str, name: &str) -> Option<(usize, String)> {
+    let rest = s.strip_prefix(name)?;
+    let lead_ws = rest.len() - rest.trim_start().len();
+    let body = &rest[lead_ws..];
+    if !body.starts_with('(') {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = name.len() + lead_ws + i + 1;
+                        return Some((end, body[1..i].trim().to_string()));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// Strip one layer of matching surrounding quotes (single or double) from a
+/// paren-call argument, leaving `foo` from `"foo"` / `'foo'`.
+fn unquote(s: &str) -> &str {
+    let t = s.trim();
+    let b = t.as_bytes();
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Convert an OpenAI-style `messages` array (+ optional OpenAI `tools`) into a
+/// Gemini `generateContent` request body **with function calling**. This lets
+/// the Gemini fallback drive the exact same tool loop as Groq. Mapping:
+///   * `system`            → `system_instruction`
+///   * `user`              → content role `user`  (text part)
+///   * `assistant` text    → content role `model` (text part)
+///   * `assistant` w/calls → content role `model` (`functionCall` parts)
+///   * `tool` result       → content role `user`  (`functionResponse` part)
+fn to_gemini_body(messages: &Value, tools: Option<&Value>) -> Value {
+    let mut contents: Vec<Value> = Vec::new();
+    let mut system = String::new();
+
+    for m in messages.as_array().into_iter().flatten() {
+        match m["role"].as_str().unwrap_or("") {
+            "system" => {
+                if let Some(t) = m["content"].as_str() {
+                    if !system.is_empty() {
+                        system.push_str("\n\n");
+                    }
+                    system.push_str(t);
+                }
+            }
+            "user" => contents.push(json!({
+                "role": "user",
+                "parts": [{ "text": m["content"].as_str().unwrap_or("") }],
+            })),
+            "assistant" => {
+                if let Some(calls) = m["tool_calls"].as_array() {
+                    let parts: Vec<Value> = calls
+                        .iter()
+                        .map(|c| {
+                            let name = c["function"]["name"].as_str().unwrap_or("");
+                            let args: Value = c["function"]["arguments"]
+                                .as_str()
+                                .and_then(|s| serde_json::from_str(s).ok())
+                                .unwrap_or_else(|| json!({}));
+                            json!({ "functionCall": { "name": name, "args": args } })
+                        })
+                        .collect();
+                    contents.push(json!({ "role": "model", "parts": parts }));
+                } else if let Some(t) = m["content"].as_str() {
+                    contents.push(json!({ "role": "model", "parts": [{ "text": t }] }));
+                }
+            }
+            "tool" => {
+                let name = m["name"].as_str().unwrap_or("");
+                let raw = m["content"].as_str().unwrap_or("");
+                // Gemini requires `response` to be a JSON object; wrap plain text.
+                let response = serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({ "result": raw }));
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "functionResponse": { "name": name, "response": response } }],
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let mut body = json!({ "contents": contents });
+    if !system.is_empty() {
+        body["system_instruction"] = json!({ "parts": [{ "text": system }] });
+    }
+    if let Some(t) = tools {
+        let decls: Vec<Value> = t
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|spec| {
+                let f = &spec["function"];
+                let name = f["name"].as_str()?;
+                let mut d = json!({
+                    "name": name,
+                    "description": f["description"].as_str().unwrap_or(""),
+                });
+                // Include `parameters` only when there are real properties —
+                // Gemini rejects an OBJECT schema with an empty `properties`.
+                let has_props = f["parameters"]["properties"]
+                    .as_object()
+                    .is_some_and(|o| !o.is_empty());
+                if has_props {
+                    d["parameters"] = f["parameters"].clone();
+                }
+                Some(d)
+            })
+            .collect();
+        body["tools"] = json!([{ "function_declarations": decls }]);
+    }
+    body
+}
+
 /// Build a synthesized assistant message carrying one tool call.
 fn synth_tool_msg(name: &str, args: &str) -> Value {
     json!({
@@ -183,6 +326,7 @@ fn recover_tool_call(failed: &str) -> Option<Value> {
 ///   * `<function/web_search={…}></function>`
 ///   * `<web_search>{…}</web_search>`
 ///   * bare `web_search({…})` / `web_search {…}`
+///   * paren-call with a bare string arg: `web_search("kata kunci")`
 /// Only recognises the given known tool names. Returns a synthesized assistant
 /// message, or `None` if the text is a normal reply.
 pub fn recover_inline_tool_call(text: &str, tool_names: &[&str]) -> Option<Value> {
@@ -205,8 +349,25 @@ pub fn recover_inline_tool_call(text: &str, tool_names: &[&str]) -> Option<Value
         .iter()
         .filter_map(|n| text.find(n).map(|pos| (pos, *n)))
         .min_by_key(|(pos, _)| *pos)?;
-    let args = first_json_object(&text[name_pos..])?;
-    Some(synth_tool_msg(name, &args))
+    let after = &text[name_pos..];
+
+    // Prefer a JSON object body if one follows the name (`web_search({…})`).
+    if let Some(args) = first_json_object(after) {
+        return Some(synth_tool_msg(name, &args));
+    }
+    // Otherwise a paren call with a bare string arg (`web_search("kata kunci")`).
+    // The only arg-taking tools use a single `query` param, so map the string to
+    // it; a no-arg call (`read_pdf()`) synthesizes empty arguments.
+    if let Some((_, inner)) = paren_call_span(after, name) {
+        let val = unquote(&inner);
+        let args = if val.is_empty() {
+            "{}".to_string()
+        } else {
+            json!({ "query": val }).to_string()
+        };
+        return Some(synth_tool_msg(name, &args));
+    }
+    None
 }
 
 /// Remove any leftover inline tool-call artifact from text meant for the user,
@@ -219,6 +380,10 @@ pub fn strip_tool_artifacts(text: &str, tool_names: &[&str]) -> String {
     // Drop `<tool>…</tool>` / self-closing tool-named tags.
     for name in tool_names {
         strip_tag_family(&mut out, &format!("<{}", name), &format!("</{}>", name));
+    }
+    // Drop paren-call artifacts the model narrated: `web_search("…")`.
+    for name in tool_names {
+        strip_paren_calls(&mut out, name);
     }
     // Collapse whitespace left behind so we don't ship blank lines.
     out.trim().to_string()
@@ -289,6 +454,24 @@ fn strip_tag_family(s: &mut String, open: &str, close: &str) {
             _ => tag_end,
         };
         s.replace_range(start..end, "");
+    }
+}
+
+/// Remove every paren-call artifact `name( … )` for tool `name` from `s`, e.g.
+/// a narrated `web_search("kata kunci")`. Only removes spans that are genuinely
+/// `name(` immediately (name directly followed by optional space then `(`), so a
+/// bare mention of the tool name in prose is left untouched.
+fn strip_paren_calls(s: &mut String, name: &str) {
+    let mut from = 0;
+    while let Some(rel) = s[from..].find(name) {
+        let start = from + rel;
+        match paren_call_span(&s[start..], name) {
+            Some((end_rel, _)) => {
+                s.replace_range(start..start + end_rel, "");
+                from = start;
+            }
+            None => from = start + name.len(),
+        }
     }
 }
 
@@ -488,6 +671,93 @@ impl AIService {
         }
     }
 
+    /// Tool-calling chat via Gemini — the fallback used when Groq is rate-limited,
+    /// so `web_search` & friends still run instead of the model stalling on a
+    /// text-only provider. Takes the same OpenAI-style `messages`/`tools` as
+    /// `groq_chat` and returns the same message shape (`content` and/or
+    /// `tool_calls`), so `chat`'s loop drives it unchanged. Tries each Gemini key.
+    pub async fn gemini_chat(messages: &Value, tools: Option<&Value>) -> Result<Value, String> {
+        let keys = gemini_keys();
+        if keys.is_empty() {
+            return Err("GEMINI_API_KEY not configured".into());
+        }
+        let body = to_gemini_body(messages, tools);
+        let mut last_err = String::new();
+        for (i, key) in keys.iter().enumerate() {
+            match Self::gemini_chat_once(&body, key).await {
+                Ok(msg) => return Ok(msg),
+                Err(e) => {
+                    log_warn!("Gemini chat key #{} failed: {}", i + 1, e);
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// One Gemini `generateContent` call, parsing any `functionCall` parts into
+    /// OpenAI-style `tool_calls` (or returning the text answer).
+    async fn gemini_chat_once(body: &Value, api_key: &str) -> Result<Value, String> {
+        let client = http_client()?;
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            GEMINI_TEXT_MODEL, api_key
+        );
+        let resp = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("Gemini request failed: {}", e))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read Gemini response: {}", e))?;
+        if !status.is_success() {
+            return Err(format!("Gemini API error ({}): {}", status, text));
+        }
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| format!("JSON parse error: {}", e))?;
+        if let Some(err_msg) = v["error"]["message"].as_str() {
+            return Err(err_msg.to_string());
+        }
+
+        let parts = v["candidates"][0]["content"]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut text_out = String::new();
+        for (idx, p) in parts.iter().enumerate() {
+            if let Some(fc) = p.get("functionCall") {
+                tool_calls.push(json!({
+                    "id": format!("gemini_{}", idx),
+                    "type": "function",
+                    "function": {
+                        "name": fc["name"].as_str().unwrap_or(""),
+                        // OpenAI shape expects `arguments` as a JSON *string*.
+                        "arguments": fc["args"].to_string(),
+                    }
+                }));
+            } else if let Some(t) = p["text"].as_str() {
+                text_out.push_str(t);
+            }
+        }
+
+        if !tool_calls.is_empty() {
+            Ok(json!({ "role": "assistant", "tool_calls": tool_calls }))
+        } else {
+            let clean = strip_reasoning(&text_out);
+            if clean.trim().is_empty() {
+                Err("Gemini: empty response".into())
+            } else {
+                Ok(json!({ "role": "assistant", "content": clean }))
+            }
+        }
+    }
+
     /// Answer a prompt about one or more attachments (images and/or PDFs).
     /// Routes to Gemma (`gemma-4-31b-it`) first, falling back to multimodal
     /// Gemini. Gemma only understands images, so when any attachment is a PDF (or
@@ -626,6 +896,9 @@ mod tests {
             r#"<function=web_search>{"query": "Re:Zero"}</function>"#,
             r#"<web_search>{"query": "Re:Zero"}</web_search>"#,
             r#"web_search({"query": "Re:Zero"})"#,
+            r#"web_search("Re:Zero")"#,
+            r#"web_search('Re:Zero')"#,
+            "Mencari info...\nweb_search(\"Re:Zero\")",
         ];
         for c in cases {
             assert_eq!(recovered_query(c).as_deref(), Some("Re:Zero"), "case: {c}");
@@ -644,6 +917,63 @@ mod tests {
     fn strips_leaked_artifact() {
         let leaked = r#"Oke sebentar <function/web_search={"query": "x"}></function> ya"#;
         assert_eq!(strip_tool_artifacts(leaked, NAMES), "Oke sebentar  ya");
+    }
+
+    #[test]
+    fn strips_leaked_paren_call() {
+        // The shape from the wild: narration followed by a bare paren call.
+        let leaked = "Mencari info terkini ya!\nweb_search(\"kondisi ekonomi indonesia\")";
+        assert_eq!(
+            strip_tool_artifacts(leaked, NAMES),
+            "Mencari info terkini ya!"
+        );
+        // A paren call sitting mid-sentence is removed without eating the prose.
+        let mid = r#"pakai web_search("harga emas") buat cek"#;
+        assert_eq!(strip_tool_artifacts(mid, NAMES), "pakai  buat cek");
+    }
+
+    #[test]
+    fn gemini_body_maps_roles_tools_and_results() {
+        let messages = json!([
+            { "role": "system", "content": "Kamu Nixie." },
+            { "role": "user", "content": "kurs dolar?" },
+            { "role": "assistant", "tool_calls": [{
+                "id": "x", "type": "function",
+                "function": { "name": "web_search", "arguments": "{\"query\":\"kurs\"}" }
+            }]},
+            { "role": "tool", "name": "web_search", "content": "{\"results\":[]}" },
+        ]);
+        let tools = json!([
+            { "type": "function", "function": {
+                "name": "web_search", "description": "cari",
+                "parameters": { "type": "object", "properties": {
+                    "query": { "type": "string" } }, "required": ["query"] }
+            }},
+            { "type": "function", "function": {
+                "name": "read_pdf", "description": "baca pdf",
+                "parameters": { "type": "object", "properties": {}, "required": [] }
+            }},
+        ]);
+        let body = to_gemini_body(&messages, Some(&tools));
+
+        // System prompt is lifted out of contents.
+        assert_eq!(body["system_instruction"]["parts"][0]["text"], "Kamu Nixie.");
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3); // user, model(functionCall), user(functionResponse)
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(
+            contents[1]["parts"][0]["functionCall"]["args"]["query"],
+            "kurs"
+        );
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["name"],
+            "web_search"
+        );
+        // web_search keeps its parameters; read_pdf (empty props) omits them.
+        let decls = body["tools"][0]["function_declarations"].as_array().unwrap();
+        assert!(decls[0]["parameters"].is_object());
+        assert!(decls[1]["parameters"].is_null());
     }
 
     #[test]

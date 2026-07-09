@@ -36,3 +36,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 [[example]]
 name = "rag_test"
 path = "test/rag_test.rs"
+
+# Live, manually-run test for the Gemini function-calling fallback. Needs a
+# GEMINI_API_KEY; run with: cargo run --example gemini_tool_test -- "your query"
+[[example]]
+name = "gemini_tool_test"
+path = "test/gemini_tool_test.rs"

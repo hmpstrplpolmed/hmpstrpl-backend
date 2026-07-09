@@ -150,21 +150,31 @@ pub async fn chat(
     for round in 0..MAX_TOOL_ROUNDS {
         // On the last round, drop tools to force a text answer.
         let use_tools = round < MAX_TOOL_ROUNDS - 1;
-        let msg = match AIService::groq_chat(
-            &Value::Array(messages.clone()),
-            if use_tools { Some(&tool_specs) } else { None },
-        )
-        .await
-        {
+        let tools_arg = if use_tools { Some(&tool_specs) } else { None };
+        let convo = Value::Array(messages.clone());
+        let msg = match AIService::groq_chat(&convo, tools_arg).await {
             Ok(m) => m,
             Err(e) => {
-                log_err!("Groq chat failed: {}", e);
-                // Last-resort fallback (Groq rate-limited → Gemini). Pass the WHOLE
-                // conversation so Gemini keeps the context, not just the bare last
-                // message.
-                let (_ok, resp) = AIService::send_request(&fallback_prompt(&messages)).await;
-                final_content = resp;
-                break;
+                // Groq rate-limited/down → Gemini, but keep tool-calling alive:
+                // gemini_chat returns the same message shape, so the loop below
+                // runs its tool_calls just like Groq's. Only if Gemini also fails
+                // do we drop to the tool-less single-shot text chain.
+                log_warn!(
+                    "Groq chat failed ({}); falling back to Gemini (with tools)",
+                    e
+                );
+                match AIService::gemini_chat(&convo, tools_arg).await {
+                    Ok(m) => m,
+                    Err(ge) => {
+                        log_err!("Gemini chat fallback also failed: {}", ge);
+                        // Pass the WHOLE conversation so the text fallback keeps
+                        // context, not just the bare last message.
+                        let (_ok, resp) =
+                            AIService::send_request(&fallback_prompt(&messages)).await;
+                        final_content = resp;
+                        break;
+                    }
+                }
             }
         };
 

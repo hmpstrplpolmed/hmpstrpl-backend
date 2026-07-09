@@ -76,7 +76,6 @@ async fn run_search(query: &str) -> Result<Vec<SearchResult>, String> {
         Ok(body) => {
             let results = parse_html_results(&body);
             if !results.is_empty() {
-                log_info!("[web_search] body: {}", body);
                 log_info!(
                     "[web_search] '{}' -> {} results (html)",
                     query,

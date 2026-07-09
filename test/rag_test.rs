@@ -53,7 +53,7 @@ async fn main() {
 
     println!("=== 1) built-in DNS resolve ===");
     for host in ["html.duckduckgo.com", "lite.duckduckgo.com"] {
-        match rag::dns::resolve_a(host) {
+        match rag::dns::resolve_a(host).await {
             Ok(ips) => println!("  {host} -> {ips:?}"),
             Err(e) => println!("  {host} -> ERR: {e}"),
         }

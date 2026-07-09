@@ -17,9 +17,26 @@ STATIC_BIN  := target/$(MUSL_TARGET)/release/$(BIN_NAME)
 build: static
 
 ## static: compile an optimized, statically linked release binary (musl)
+#
+# `ring` (pulled in by rustls) compiles C/asm and therefore needs a musl C
+# cross-compiler. Rather than requiring `x86_64-linux-musl-gcc`, we use zig as
+# that compiler via `cargo-zigbuild` — which "just works" and is available from
+# nixpkgs. Resolution order:
+#   1. cargo-zigbuild already on PATH  → use it directly
+#   2. else nix available              → pull cargo-zigbuild+zig via nix-shell
+#   3. else                            → plain cargo (needs x86_64-linux-musl-gcc)
 static:
 	@rustup target add $(MUSL_TARGET) >/dev/null 2>&1 || true
-	cargo build --release --target $(MUSL_TARGET)
+	@if command -v cargo-zigbuild >/dev/null 2>&1; then \
+		echo "→ cargo-zigbuild (zig as musl C cross-compiler)"; \
+		cargo zigbuild --release --target $(MUSL_TARGET); \
+	elif command -v nix-shell >/dev/null 2>&1; then \
+		echo "→ cargo-zigbuild via nix-shell (zig as musl C cross-compiler)"; \
+		nix-shell -p cargo-zigbuild zig --run 'cargo zigbuild --release --target $(MUSL_TARGET)'; \
+	else \
+		echo "→ plain cargo (requires x86_64-linux-musl-gcc on PATH)"; \
+		cargo build --release --target $(MUSL_TARGET); \
+	fi
 	@echo ""
 	@echo "Static binary → $(STATIC_BIN)"
 	@file $(STATIC_BIN)
