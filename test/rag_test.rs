@@ -4,14 +4,15 @@
 //! stand-in log macros), so what you exercise here is exactly the code the bot
 //! runs — no drift between the test and production.
 //!
-//! Run it (needs the network / DuckDuckGo reachable):
+//! Run it (needs the network):
 //!
 //!     cargo run --example rag_test                 # default query
 //!     cargo run --example rag_test -- "rust vs c++ perbedaan"
 //!
 //! What it does:
-//!   1. Resolves the DDG hosts with the built-in DNS.
-//!   2. Runs a full search (html → lite fallback) + opens the top pages.
+//!   1. Resolves the search hosts with the built-in DNS.
+//!   2. Runs a full search (brave → ddg html → ddg lite fallback) + opens the
+//!      top pages (JS-only pages retried via the r.jina.ai renderer).
 //!   3. Pretty-prints the JSON the model would receive.
 
 // Stand-in logging so the included modules compile outside the main crate.
@@ -52,7 +53,11 @@ async fn main() {
     };
 
     println!("=== 1) built-in DNS resolve ===");
-    for host in ["html.duckduckgo.com", "lite.duckduckgo.com"] {
+    for host in [
+        "search.brave.com",
+        "html.duckduckgo.com",
+        "lite.duckduckgo.com",
+    ] {
         match rag::dns::resolve_a(host).await {
             Ok(ips) => println!("  {host} -> {ips:?}"),
             Err(e) => println!("  {host} -> ERR: {e}"),

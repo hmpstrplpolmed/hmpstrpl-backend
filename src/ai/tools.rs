@@ -92,6 +92,14 @@ pub fn specs() -> Value {
 /// (JSON or plain text) fed back to the model as the tool result. Never panics —
 /// errors are returned as JSON so the model can react.
 pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> String {
+    // Defense in depth: recovered/malformed calls can carry separator junk on
+    // the name (`web_search=`, `functions.web_search`); strip everything that
+    // isn't part of an identifier so the match below still recognises the tool.
+    let name = name
+        .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .rsplit('.')
+        .next()
+        .unwrap_or(name);
     match name {
         "read_pdf" => read_attachment(ctx, is_pdf, "PDF").await,
         "read_image" => read_attachment(ctx, is_image, "gambar").await,
@@ -116,7 +124,10 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> String {
             }
             searcher::search(query).await
         }
-        other => json!({"error": format!("unknown tool: {}", other)}).to_string(),
+        other => {
+            crate::log_warn!("[AI tool] unknown tool dispatched: '{}'", other);
+            json!({"error": format!("unknown tool: {}", other)}).to_string()
+        }
     }
 }
 

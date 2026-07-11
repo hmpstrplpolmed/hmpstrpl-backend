@@ -25,14 +25,20 @@ fn system_prompt(username: &str, persona: Option<&str>, attachments: &[String]) 
          cari info terkini di internet (web_search), baca isi PDF yang dikirim \
          user (read_pdf), atau baca teks di gambar yang dikirim user (read_image). \
          Jangan mengarang fakta; kalau butuh data terbaru, pakai web_search.\n\
+         Kamu PUNYA akses internet lewat tool web_search. JANGAN PERNAH bilang \
+         kamu tidak punya akses internet atau menyuruh user mencari sendiri. \
+         Untuk pertanyaan tentang kurs/harga, berita, jadwal/event, cuaca, skor, \
+         atau fakta yang bisa berubah, LANGSUNG panggil web_search lebih dulu \
+         tanpa menunggu diminta.\n\
          PENTING soal tools: kalau sebuah tool mengembalikan data (JSON), PERCAYAI \
          dan pakai data itu sebagai fakta. JANGAN bilang 'tidak ditemukan' kalau \
          tool sudah memberi hasil. Sajikan hasilnya dengan rapi (mis. judul, artis, \
          durasi, link untuk lagu). Untuk web_search: rangkum jawaban dari field \
          'content'/'snippet' hasil pencarian, jawab langsung ke pertanyaan user, \
          lalu sebutkan sumbernya (url) di akhir. Untuk read_pdf/read_image: pakai \
-         teks di field 'content' sebagai isi file untuk menjawab. Kalau tool \
-         mengembalikan {{\"error\": ...}}, baru sampaikan dengan sopan bahwa gagal.",
+         teks di field 'content' sebagai isi file untuk menjawab. Kalau ada link spesifik\
+         dari hasil json maka gunakan format [\"Link\": \"[url]\"]. Jgn url biasa contohnya [example.com].\
+         Kalau tool mengembalikan {{\"error\": ...}}, baru sampaikan dengan sopan bahwa gagal.",
         username,
         now = crate::ai::now_wib()
     );
@@ -93,7 +99,17 @@ fn fallback_prompt(messages: &[Value]) -> String {
         s.push_str(content);
         s.push_str("\n\n");
     }
-    s.push_str("Balas sebagai Nixie, langsung ke pesan terakhir user:");
+    s.push_str(
+        "Balas sebagai Nixie, langsung ke pesan terakhir user. Kalau kamu perlu \
+         berpikir atau menganalisis dulu, tulis SEMUA proses berpikirmu di dalam \
+         tag <think>...</think>; di luar tag itu keluarkan HANYA jawaban final \
+         untuk user — jangan mengulang atau merangkum instruksi di atas, jangan \
+         pakai label, poin analisis, atau draf. Catatan: tool pencarian sedang \
+         tidak tersedia sementara, jadi jawab dari pengetahuanmu; kalau datanya \
+         mungkin berubah, katakan jujur bahwa itu bisa saja sudah tidak terbaru \
+         dan tawarkan untuk dicoba lagi nanti — jangan menyuruh user mencari \
+         sendiri di situs lain:",
+    );
     s
 }
 

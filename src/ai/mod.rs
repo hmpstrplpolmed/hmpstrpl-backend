@@ -4,7 +4,7 @@ pub mod extract;
 pub mod memory;
 pub mod tools;
 
-use crate::{config, log_err, log_warn};
+use crate::{config, log_err, log_info, log_warn};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -17,10 +17,10 @@ const GEMMA_VISION_MODEL: &str = "gemma-4-31b-it";
 const GEMINI_VISION_MODEL: &str = "gemini-2.5-flash";
 
 /// Text-generation fallback chain, in priority order:
-///   1–2. Groq `llama-3.3-70b-versatile` — key #1 then key #2 (tool-capable)
-///   3.   Gemini `gemini-2.5-flash`
-///   4.   Gemma `gemma-4-31b-it`
-///   5–6. Groq `llama-3.1-8b-instant` — key #1 then key #2
+///   1–4. Groq `llama-3.3-70b-versatile` — keys #1–#4 in turn (tool-capable)
+///   5.   Gemini `gemini-2.5-flash`
+///   6.   Gemma `gemma-4-31b-it`
+///   7–10. Groq `llama-3.1-8b-instant` — keys #1–#4 in turn
 const GROQ_PRIMARY_MODEL: &str = "llama-3.3-70b-versatile";
 const GROQ_FAST_MODEL: &str = "llama-3.1-8b-instant";
 const GEMINI_TEXT_MODEL: &str = "gemini-2.5-flash";
@@ -28,10 +28,15 @@ const GEMMA_TEXT_MODEL: &str = "gemma-4-31b-it";
 
 /// Configured Groq API keys in priority order, skipping any that are empty.
 fn groq_keys() -> Vec<&'static str> {
-    [config::groq_api_key(), config::groq_api_key_2()]
-        .into_iter()
-        .filter(|k| !k.is_empty())
-        .collect()
+    [
+        config::groq_api_key(),
+        config::groq_api_key_2(),
+        config::groq_api_key_3(),
+        config::groq_api_key_4(),
+    ]
+    .into_iter()
+    .filter(|k| !k.is_empty())
+    .collect()
 }
 
 /// Configured Gemini/Gemma API keys in priority order (same Google API),
@@ -310,8 +315,13 @@ fn synth_tool_msg(name: &str, args: &str) -> Value {
 fn recover_tool_call(failed: &str) -> Option<Value> {
     let start = failed.find("<function=")? + "<function=".len();
     let rest = &failed[start..];
-    let name_end = rest.find(|c: char| c.is_whitespace() || c == '>' || c == '{')?;
-    let name = rest[..name_end].trim().trim_end_matches('>');
+    // The name is only identifier chars; llama glues separators straight onto
+    // it (`<function=web_search={…}>`), so stopping at "whitespace or { or >"
+    // would keep a trailing `=` and make the name unrecognisable downstream.
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..name_end];
     if name.is_empty() {
         return None;
     }
@@ -389,26 +399,48 @@ pub fn strip_tool_artifacts(text: &str, tool_names: &[&str]) -> String {
     out.trim().to_string()
 }
 
-/// Strip a model's exposed chain-of-thought from a user-facing reply. Removes
-/// `<think>…</think>` / `<thinking>…</thinking>` blocks (some vision/reasoning
-/// models emit them), and — if the reply is dominated by reasoning scaffolding
-/// like `Draft 1:` / `Draft 2 (Better):` — keeps only the last drafted answer.
-pub fn strip_reasoning(text: &str) -> String {
+/// Split a model reply into `(user-facing answer, hidden reasoning)`. Reasoning
+/// is anything inside `<think>…</think>` / `<thinking>…</thinking>` blocks
+/// (fallback prompts ask the model to put its thinking there), plus any draft
+/// scaffolding like `Draft 1:` / `Draft 2 (Better):` before the last drafted
+/// answer. The reasoning is returned instead of dropped so callers can log it
+/// for debugging without ever showing it to the user.
+pub fn split_reasoning(text: &str) -> (String, String) {
     let mut out = text.to_string();
+    let mut reasoning = String::new();
     for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
-        strip_paired(&mut out, open, close);
+        extract_paired(&mut out, open, close, &mut reasoning);
     }
-    // If the model laid out labelled drafts, the real answer is the last one.
-    // Match a line starting with "Draft <n>" (optionally "(…)") then ':'.
-    if let Some(answer) = last_draft(&out) {
-        return answer;
+    // If the model laid out labelled drafts, the real answer is the last one;
+    // everything before it is scaffolding.
+    if let Some(pos) = last_draft_pos(&out) {
+        let answer = out[pos..].trim().to_string();
+        if !answer.is_empty() {
+            push_reasoning(&mut reasoning, out[..pos].trim());
+            return (answer, reasoning);
+        }
     }
-    out.trim().to_string()
+    (out.trim().to_string(), reasoning)
 }
 
-/// Return the text after the final `Draft N:` / `Draft N (label):` marker, if
+/// Log reasoning that was stripped from a user-facing reply, truncated so a
+/// rambling model can't flood the log.
+fn log_reasoning(model: &str, reasoning: &str) {
+    let reasoning = reasoning.trim();
+    if reasoning.is_empty() {
+        return;
+    }
+    const MAX_CHARS: usize = 1500;
+    let mut shown: String = reasoning.chars().take(MAX_CHARS).collect();
+    if shown.len() < reasoning.len() {
+        shown.push('…');
+    }
+    log_info!("[AI thinking][{}] {}", model, shown);
+}
+
+/// Byte offset just past the final `Draft N:` / `Draft N (label):` marker, if
 /// the reply contains any such markers (case-insensitive on "draft").
-fn last_draft(s: &str) -> Option<String> {
+fn last_draft_pos(s: &str) -> Option<usize> {
     let lower = s.to_lowercase();
     let mut from = 0usize;
     let mut last: Option<usize> = None;
@@ -422,19 +454,30 @@ fn last_draft(s: &str) -> Option<String> {
         }
         from = idx + "draft ".len();
     }
-    last.map(|p| s[p..].trim().to_string())
-        .filter(|a| !a.is_empty())
+    last
 }
 
-/// Remove `open…close` spans (including their bodies), used for reasoning tags.
-fn strip_paired(s: &mut String, open: &str, close: &str) {
+/// Remove `open…close` spans from `s`, appending their bodies to `reasoning`.
+fn extract_paired(s: &mut String, open: &str, close: &str, reasoning: &mut String) {
     while let Some(start) = s.find(open) {
-        let end = match s[start..].find(close) {
-            Some(rel) => start + rel + close.len(),
-            None => s.len(), // unterminated: drop to the end
+        let (body_end, end) = match s[start..].find(close) {
+            Some(rel) => (start + rel, start + rel + close.len()),
+            None => (s.len(), s.len()), // unterminated: drop to the end
         };
+        push_reasoning(reasoning, s[start + open.len()..body_end].trim());
         s.replace_range(start..end, "");
     }
+}
+
+/// Append a chunk of extracted reasoning, blank-line-separated.
+fn push_reasoning(reasoning: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if !reasoning.is_empty() {
+        reasoning.push_str("\n\n");
+    }
+    reasoning.push_str(chunk);
 }
 
 /// Remove every `open … >` span from `s`, extending through a matching close tag
@@ -514,7 +557,7 @@ impl AIService {
     /// Low-level Groq chat completion supporting tool-calling. `messages` is the
     /// full OpenAI-style array; when `tools` is given the model may return
     /// `tool_calls`. Tries the primary model against each configured Groq key in
-    /// order (key #1 → key #2), so a rate-limited key falls through to the next.
+    /// order (key #1 → #4), so a rate-limited key falls through to the next.
     /// Returns the raw assistant `message` object (`content` and/or `tool_calls`).
     pub async fn groq_chat(messages: &Value, tools: Option<&Value>) -> Result<Value, String> {
         let keys = groq_keys();
@@ -749,7 +792,8 @@ impl AIService {
         if !tool_calls.is_empty() {
             Ok(json!({ "role": "assistant", "tool_calls": tool_calls }))
         } else {
-            let clean = strip_reasoning(&text_out);
+            let (clean, reasoning) = split_reasoning(&text_out);
+            log_reasoning(GEMINI_TEXT_MODEL, &reasoning);
             if clean.trim().is_empty() {
                 Err("Gemini: empty response".into())
             } else {
@@ -766,27 +810,32 @@ impl AIService {
         let guided = format!(
             "Kamu Nixie, asisten Discord. Saat ini {now} (WIB). Jawab natural, \
              ringkas, dan ramah dalam Bahasa Indonesia. Hindari format bullet berlebihan.\n\
-             PENTING: keluarkan HANYA jawaban final untuk user. JANGAN tampilkan \
-             proses berpikir, analisis, langkah-langkah, atau draf. Jangan pakai \
-             tag <think>/<thinking> atau label seperti 'Draft 1'. Langsung balas \
-             seolah sedang chat biasa.\n\n{}",
+             PENTING: kalau kamu perlu berpikir atau menganalisis dulu, tulis SEMUA \
+             proses berpikirmu di dalam tag <think>...</think>. Di luar tag itu, \
+             keluarkan HANYA jawaban final untuk user — tanpa analisis, \
+             langkah-langkah, draf, atau label seperti 'Draft 1', dan jangan \
+             mengulang instruksi ini. Langsung balas seolah sedang chat biasa.\n\n{}",
             prompt,
             now = now_wib()
         );
-        let clean = |resp: &str| Self::format_response(&strip_reasoning(resp));
+        let clean = |model: &str, resp: &str| {
+            let (answer, reasoning) = split_reasoning(resp);
+            log_reasoning(model, &reasoning);
+            Self::format_response(&answer)
+        };
 
         // Gemma can't read non-image documents; only try it when everything is an
         // image. PDFs (and anything non-image) go straight to Gemini.
         let all_images = media.iter().all(|(mime, _)| mime.starts_with("image/"));
         if all_images {
             match Self::gemini_generate(GEMMA_VISION_MODEL, &guided, media).await {
-                Ok(resp) => return (true, clean(&resp)),
+                Ok(resp) => return (true, clean(GEMMA_VISION_MODEL, &resp)),
                 Err(e) => log_warn!("Gemma vision failed, falling back to Gemini: {}", e),
             }
         }
 
         match Self::gemini_generate(GEMINI_VISION_MODEL, &guided, media).await {
-            Ok(resp) => (true, clean(&resp)),
+            Ok(resp) => (true, clean(GEMINI_VISION_MODEL, &resp)),
             Err(gemini_err) => {
                 log_err!("Vision failed on Gemini: {}", gemini_err);
                 (
@@ -834,8 +883,8 @@ impl AIService {
     }
 
     /// Single-shot text generation walking the full fallback chain (see the
-    /// `GROQ_PRIMARY_MODEL` doc): Groq-70b (key1, key2) → Gemini → Gemma →
-    /// Groq-8b (key1, key2). Returns `(true, reply)` from the first provider that
+    /// `GROQ_PRIMARY_MODEL` doc): Groq-70b (keys 1–4) → Gemini → Gemma →
+    /// Groq-8b (keys 1–4). Returns `(true, reply)` from the first provider that
     /// answers, or `(false, apology)` if every provider failed.
     pub async fn send_request(prompt: &str) -> (bool, String) {
         let mut errors: Vec<String> = Vec::new();
@@ -851,7 +900,11 @@ impl AIService {
         // 3–4: Gemini, then Gemma (both via Google generateContent, text-only).
         for model in [GEMINI_TEXT_MODEL, GEMMA_TEXT_MODEL] {
             match Self::gemini_generate(model, prompt, &[]).await {
-                Ok(r) => return (true, Self::format_response(&strip_reasoning(&r))),
+                Ok(r) => {
+                    let (answer, reasoning) = split_reasoning(&r);
+                    log_reasoning(model, &reasoning);
+                    return (true, Self::format_response(&answer));
+                }
                 Err(e) => errors.push(format!("{}: {}", model, e)),
             }
         }
@@ -957,7 +1010,10 @@ mod tests {
         let body = to_gemini_body(&messages, Some(&tools));
 
         // System prompt is lifted out of contents.
-        assert_eq!(body["system_instruction"]["parts"][0]["text"], "Kamu Nixie.");
+        assert_eq!(
+            body["system_instruction"]["parts"][0]["text"],
+            "Kamu Nixie."
+        );
         let contents = body["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 3); // user, model(functionCall), user(functionResponse)
         assert_eq!(contents[0]["role"], "user");
@@ -971,28 +1027,68 @@ mod tests {
             "web_search"
         );
         // web_search keeps its parameters; read_pdf (empty props) omits them.
-        let decls = body["tools"][0]["function_declarations"].as_array().unwrap();
+        let decls = body["tools"][0]["function_declarations"]
+            .as_array()
+            .unwrap();
         assert!(decls[0]["parameters"].is_object());
         assert!(decls[1]["parameters"].is_null());
     }
 
     #[test]
+    fn recovers_failed_generation_name_with_glued_separator() {
+        // Exact shape from production: llama glues `=` between name and args,
+        // which must not end up as part of the tool name.
+        let fg = r#"<function=web_search={"query": "10 rekomendasi anime isekai terbaru"}>"#;
+        let msg = recover_tool_call(fg).unwrap();
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "web_search");
+        let args: Value = serde_json::from_str(
+            msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["query"], "10 rekomendasi anime isekai terbaru");
+    }
+
+    #[test]
     fn strips_think_blocks() {
         let t = "<think>user wants X, plan...</think>Halo! Ini jawabannya.";
-        assert_eq!(strip_reasoning(t), "Halo! Ini jawabannya.");
+        assert_eq!(split_reasoning(t).0, "Halo! Ini jawabannya.");
     }
 
     #[test]
     fn keeps_last_draft_only() {
         let t = "Analisis: bla bla.\nDraft 1 (Too formal): Halo saya...\n\
                  Draft 2 (Better): Hehe, bukan Llama 3 biasa kok.";
-        assert_eq!(strip_reasoning(t), "Hehe, bukan Llama 3 biasa kok.");
+        assert_eq!(split_reasoning(t).0, "Hehe, bukan Llama 3 biasa kok.");
     }
 
     #[test]
     fn plain_reply_untouched_by_reasoning_strip() {
         let t = "Hehe, bukan Llama 3 biasa kok. Ini Llama 3.3 70B.";
-        assert_eq!(strip_reasoning(t), t);
+        assert_eq!(split_reasoning(t).0, t);
+    }
+
+    #[test]
+    fn split_reasoning_returns_think_body_for_logging() {
+        let t =
+            "<think>user tanya DLsite, jelaskan singkat</think>DLsite itu platform digital Jepang.";
+        let (answer, reasoning) = split_reasoning(t);
+        assert_eq!(answer, "DLsite itu platform digital Jepang.");
+        assert_eq!(reasoning, "user tanya DLsite, jelaskan singkat");
+    }
+
+    #[test]
+    fn split_reasoning_collects_drafts_and_unterminated_think() {
+        // Unterminated <think> drops to end of string; draft scaffolding before
+        // the last draft is reasoning too.
+        let t = "Analisis dulu.\nDraft 1: kaku.\nDraft 2 (Better): Santai aja kok.";
+        let (answer, reasoning) = split_reasoning(t);
+        assert_eq!(answer, "Santai aja kok.");
+        assert!(reasoning.contains("Analisis dulu."));
+        assert!(reasoning.contains("Draft 1: kaku."));
+
+        let (answer, reasoning) = split_reasoning("Oke!<think>mikir tanpa penutup");
+        assert_eq!(answer, "Oke!");
+        assert_eq!(reasoning, "mikir tanpa penutup");
     }
 
     #[test]

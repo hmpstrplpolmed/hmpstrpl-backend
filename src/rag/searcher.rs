@@ -1,12 +1,22 @@
-//! Web search tool for the AI, backed by DuckDuckGo's HTML endpoints.
+//! Web search tool for the AI.
 //!
-//! Cloudflare/DDG answers 403 to requests that "look like a bot". Two levers
-//! are used against that:
+//! Backend order: **Brave Search first** (server-rendered HTML, and — unlike
+//! DuckDuckGo — not DNS-poisoned by Indonesian ISPs, so it answers fast on the
+//! plain system resolver), then DuckDuckGo's `html` and `lite` endpoints as
+//! fallbacks; those need the DoH-resolved-IP retry below to get past the ISP
+//! block. (Bing was evaluated and rejected: it now serves an empty JS-only
+//! shell to non-browser clients, even with primed cookies.)
+//!
+//! Anti-bot levers used on every fetch:
 //!   1. Realistic browser headers (User-Agent, Accept, Sec-Fetch-*).
 //!   2. Our built-in DNS resolver (`rag::dns`) resolves the host and we hand
 //!      each resolved IP to reqwest via `.resolve()`, retrying address-by-
 //!      address. This both keeps the binary static-linkable (no libc resolver)
 //!      and lets us dodge a single edge IP that is blocking us.
+//!
+//! Result pages that render client-side (JS-only SPAs yield a near-empty HTML
+//! shell) are retried through the `r.jina.ai` reader proxy, which executes the
+//! page's JavaScript in a headless browser and returns the rendered text.
 //!
 //! Returns a compact JSON digest (title/url/snippet of the top results) that is
 //! fed straight back to the model as the tool result.
@@ -19,11 +29,14 @@ use std::time::Duration;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-const MAX_RESULTS: usize = 5;
+const MAX_RESULTS: usize = 10;
 /// How many of the top result links to actually open and read.
-const PAGES_TO_OPEN: usize = 2;
+const PAGES_TO_OPEN: usize = 3;
 /// Max characters of extracted page text kept per opened page.
 const PAGE_TEXT_LIMIT: usize = 1200;
+/// Below this many chars of extracted text a page is treated as a JS-rendered
+/// shell and retried through the JS-rendering reader proxy.
+const MIN_PAGE_TEXT: usize = 200;
 
 struct SearchResult {
     title: String,
@@ -63,9 +76,33 @@ pub async fn search(query: &str) -> String {
     format_results(query, &results)
 }
 
-/// Query DuckDuckGo (html endpoint, then lite fallback) and parse the results.
+/// Query the backends in order — Brave, then DuckDuckGo html, then DDG lite —
+/// returning the first non-empty batch of parsed results.
 async fn run_search(query: &str) -> Result<Vec<SearchResult>, String> {
     let q = encode_query(query);
+
+    // 1) Brave: server-rendered HTML, reachable via plain system DNS on
+    //    networks that poison DDG's records (no 6s dead attempt first).
+    match fetch_body(
+        "search.brave.com",
+        &format!("https://search.brave.com/search?q={}", q),
+    )
+    .await
+    {
+        Ok(body) => {
+            let results = parse_brave_results(&body);
+            if !results.is_empty() {
+                log_info!(
+                    "[web_search] '{}' -> {} results (brave)",
+                    query,
+                    results.len()
+                );
+                return Ok(results);
+            }
+            log_warn!("[web_search] brave: 0 results; trying ddg html");
+        }
+        Err(e) => log_warn!("[web_search] brave failed ({}); trying ddg html", e),
+    }
 
     match fetch_body(
         "html.duckduckgo.com",
@@ -97,7 +134,7 @@ async fn run_search(query: &str) -> Result<Vec<SearchResult>, String> {
         Ok(body) => {
             let results = parse_lite_results(&body);
             if results.is_empty() {
-                return Err("both endpoints returned 0 results".into());
+                return Err("all backends returned 0 results".into());
             }
             log_info!(
                 "[web_search] '{}' -> {} results (lite)",
@@ -106,7 +143,7 @@ async fn run_search(query: &str) -> Result<Vec<SearchResult>, String> {
             );
             Ok(results)
         }
-        Err(e) => Err(format!("both endpoints failed (last: {})", e)),
+        Err(e) => Err(format!("all backends failed (last: {})", e)),
     }
 }
 
@@ -176,20 +213,102 @@ async fn fetch(ip: Option<IpAddr>, host: &str, url: &str) -> Result<(u16, String
         .header("Upgrade-Insecure-Requests", "1")
         .send()
         .await
-        .map_err(|e| format!("request: {}", e))?;
+        .map_err(|e| format!("request: {}", err_chain(&e)))?;
 
     let status = resp.status().as_u16();
-    let body = resp.text().await.map_err(|e| format!("body: {}", e))?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("body: {}", err_chain(&e)))?;
     Ok((status, body))
 }
 
+/// Format an error with its full `source()` chain. reqwest's `Display` alone is
+/// just "error sending request for url (…)" — the root cause (connect timeout,
+/// TLS failure, connection reset, …) that actually explains the failure lives
+/// in the chain.
+fn err_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut src = e.source();
+    while let Some(cause) = src {
+        s.push_str(": ");
+        s.push_str(&cause.to_string());
+        src = cause.source();
+    }
+    s
+}
+
 /// Open a result URL and extract readable text (scripts/styles/tags removed).
+/// Pages that come back as a JS-only shell (SPAs render client-side, so plain
+/// HTTP sees almost no text) are retried through `r.jina.ai`, a public reader
+/// proxy that executes the page's JavaScript headlessly and returns the
+/// rendered content as plain text/markdown.
 async fn fetch_page_text(url: &str) -> Result<String, String> {
     let host = host_of(url).ok_or_else(|| "bad url".to_string())?;
-    let body = fetch_body(&host, url).await?;
-    let text = extract_readable_text(&body);
-    log_info!("[web_search] opened {} ({} chars)", url, text.len());
-    Ok(text)
+    let direct = match fetch_body(&host, url).await {
+        Ok(body) => extract_readable_text(&body),
+        Err(e) => {
+            log_info!("[web_search] direct fetch of {} failed: {}", url, e);
+            String::new()
+        }
+    };
+    if direct.len() >= MIN_PAGE_TEXT {
+        log_info!("[web_search] Body {:?}", direct);
+        log_info!("[web_search] opened {} ({} chars)", url, direct.len());
+        return Ok(direct);
+    }
+
+    // The proxy already returns rendered text (not HTML), so just collapse
+    // whitespace and truncate — no tag stripping needed.
+    match fetch_body("r.jina.ai", &format!("https://r.jina.ai/{}", url)).await {
+        // The proxy reports a blocked/captcha'd target inside a 200 body; that
+        // warning text is useless to the model, so treat it as a miss.
+        Ok(body) if !body.contains("Warning: Target URL returned error") => {
+            // Keep only what follows the proxy's "Markdown Content:" header
+            // (before it are Title:/URL Source: metadata lines we already have).
+            let content = body
+                .split_once("Markdown Content:")
+                .map(|(_, c)| c)
+                .unwrap_or(&body);
+            let rendered: String = content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(PAGE_TEXT_LIMIT)
+                .collect();
+            if rendered.len() > direct.len() {
+                log_info!(
+                    "[web_search] opened {} via js-render ({} chars)",
+                    url,
+                    rendered.len()
+                );
+                return Ok(rendered);
+            }
+            fallthrough_direct(url, direct)
+        }
+        Ok(_) => {
+            log_info!(
+                "[web_search] js-render of {}: target blocked the proxy",
+                url
+            );
+            fallthrough_direct(url, direct)
+        }
+        Err(e) => {
+            log_info!("[web_search] js-render of {} failed: {}", url, e);
+            fallthrough_direct(url, direct)
+        }
+    }
+}
+
+/// Keep whatever thin direct text we have when the JS-render retry didn't help.
+fn fallthrough_direct(url: &str, direct: String) -> Result<String, String> {
+    if direct.is_empty() {
+        Err("no readable text (direct and js-render both empty)".into())
+    } else {
+        log_info!("[web_search] opened {} ({} chars)", url, direct.len());
+        Ok(direct)
+    }
 }
 
 /// Strip scripts/styles/tags/entities from HTML and return collapsed, truncated
@@ -245,6 +364,48 @@ fn host_of(url: &str) -> Option<String> {
     } else {
         Some(host.to_string())
     }
+}
+
+/// Extract (title, url, snippet) triples from a Brave Search results page. Each
+/// organic web result is a `<div class="snippet …" data-type="web">`; inside it
+/// the result anchor is the first `href`, the title lives in a
+/// `search-snippet-title` div, and the description in a `generic-snippet` div.
+/// (Svelte class suffixes like `svelte-14r20fy` change per deploy, so only the
+/// stable semantic class names are matched.)
+fn parse_brave_results(body: &str) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    for segment in body.split("data-type=\"web\"").skip(1) {
+        let Some(href) = extract_attr(segment, "href=\"") else {
+            continue;
+        };
+        let title = segment
+            .find("search-snippet-title")
+            .and_then(|i| extract_between(&segment[i..], ">", "</div>"))
+            .unwrap_or_default();
+        let title = html_unescape(&strip_tags(&title));
+        let snippet = segment
+            .find("generic-snippet")
+            .and_then(|i| extract_between(&segment[i..], ">", "</div>"))
+            .unwrap_or_default();
+        // Collapse the whitespace the stripped Svelte comment markers leave.
+        let snippet = html_unescape(&strip_tags(&snippet))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if title.is_empty() || !href.starts_with("http") {
+            continue;
+        }
+        out.push(SearchResult {
+            title,
+            url: href,
+            snippet,
+            content: None,
+        });
+        if out.len() >= MAX_RESULTS {
+            break;
+        }
+    }
+    out
 }
 
 /// Extract (title, url, snippet) triples from a DuckDuckGo HTML results page.
@@ -464,4 +625,33 @@ fn html_unescape(s: &str) -> String {
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_brave_results() {
+        // Trimmed-down copy of Brave's real markup: Svelte comment markers,
+        // per-deploy class suffixes, title inside the anchor.
+        let body = concat!(
+            "<div class=\"snippet  svelte-jmfu5f\" data-pos=\"0\" data-type=\"web\" data-keynav=\"true\">",
+            "<div class=\"result-wrapper svelte-x\"><a href=\"https://bluearchive.wiki/wiki/Minigames\" class=\"svelte-y l1\">",
+            "<div class=\"title search-snippet-title line-clamp-1 svelte-y\" title=\"Minigames - Blue Archive Wiki\">",
+            "Minigames - Blue <b>Archive</b> Wiki</div></a>",
+            "<div class=\"generic-snippet svelte-z\"><div class=\"content svelte-z\">",
+            "<!--[-1--><!--]--> <!---->Daftar minigame &amp; event.<!----></div></div></div></div>",
+            "<div class=\"snippet svelte-jmfu5f\" data-pos=\"1\" data-type=\"web\">",
+            "<a href=\"https://example.org/ba\"><div class=\"title search-snippet-title\">Judul Kedua</div></a></div>",
+        );
+        let r = parse_brave_results(body);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].url, "https://bluearchive.wiki/wiki/Minigames");
+        assert_eq!(r[0].title, "Minigames - Blue Archive Wiki");
+        assert_eq!(r[0].snippet, "Daftar minigame & event.");
+        assert_eq!(r[1].url, "https://example.org/ba");
+        assert_eq!(r[1].title, "Judul Kedua");
+        assert_eq!(r[1].snippet, "");
+    }
 }
