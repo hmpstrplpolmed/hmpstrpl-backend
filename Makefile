@@ -10,6 +10,8 @@ BIN_NAME    := api-hmps
 MUSL_TARGET := x86_64-unknown-linux-musl
 STATIC_BIN  := target/$(MUSL_TARGET)/release/$(BIN_NAME)
 
+export RUSTUP_TOOLCHAIN := stable
+
 .DEFAULT_GOAL := build
 .PHONY: build static run strip clean check fmt help
 
