@@ -13,3 +13,5 @@ pub mod posts;
 pub mod tags;
 pub mod users;
 pub mod web;
+pub mod instagram;
+

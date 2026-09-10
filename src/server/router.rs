@@ -68,6 +68,29 @@ fn check_headers(req: &Request) -> Option<Response> {
     }
 }
 
+/// Validate the Bearer token (JWT/Sanctum) against personal_access_tokens table.
+fn check_bearer(req: &Request) -> Option<Response> {
+    let auth = match req.header("authorization") {
+        Some(a) if !a.is_empty() => a,
+        _ => return Some(response::error("Unauthorized: Missing Authorization header", 401)),
+    };
+    let (id, plain) = match crate::support::parse_bearer(auth) {
+        Some(pair) => pair,
+        None => return Some(response::error("Unauthorized: Invalid Bearer token format", 401)),
+    };
+    let hashed = crate::support::token_hash(&plain);
+    let valid = crate::database::mysql::query_scalar_i64(
+        "SELECT COUNT(*) FROM personal_access_tokens WHERE id = ? AND token = ?",
+        crate::handlers::common::p(vec![mysql::Value::from(id), mysql::Value::from(hashed)]),
+    )
+    .unwrap_or(0);
+    if valid > 0 {
+        None
+    } else {
+        Some(response::error("Unauthorized: Invalid or expired token", 401))
+    }
+}
+
 /// Entry point: turn a parsed request into a response.
 pub fn dispatch(req: &Request) -> Response {
     // CORS preflight.
@@ -100,6 +123,13 @@ pub fn dispatch(req: &Request) -> Response {
     let protected = path.starts_with("/admin") || path == "/auth/logout";
     if protected {
         if let Some(err) = check_headers(req) {
+            return err;
+        }
+    }
+
+    // Extra dual-layer protection: sensitive Instagram admin endpoints also require valid Bearer token
+    if path.starts_with("/admin/instagram") {
+        if let Some(err) = check_bearer(req) {
             return err;
         }
     }
@@ -140,6 +170,10 @@ pub fn dispatch(req: &Request) -> Response {
     try_route!("POST", "/contact", handlers::misc::contact_store);
     try_route!("POST", "/auth/login", handlers::auth::login);
     try_route!("POST", "/auth/register", handlers::auth::register);
+
+    // Instagram (public feed)
+    try_route!("GET", "/instagram/feed", handlers::instagram::feed);
+    try_route!("GET", "/instagram/feed/{id}", handlers::instagram::show);
 
     // ---------------- PROTECTED ----------------
     try_route!("POST", "/auth/logout", handlers::auth::logout);
@@ -376,6 +410,12 @@ pub fn dispatch(req: &Request) -> Response {
         "/admin/authorization/permissions",
         handlers::authorization::destroy_permission
     );
+
+    // Instagram Integration (Admin management)
+    try_route!("GET", "/admin/instagram/auth-url", handlers::instagram::auth_url);
+    try_route!("POST", "/admin/instagram/exchange", handlers::instagram::exchange);
+    try_route!("GET", "/admin/instagram/status", handlers::instagram::status);
+    try_route!("POST", "/admin/instagram/refresh", handlers::instagram::refresh);
 
     response::error("Not found", 404)
 }

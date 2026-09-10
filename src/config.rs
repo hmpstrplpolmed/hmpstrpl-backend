@@ -41,6 +41,9 @@ pub struct Config {
     /// Paths to the `ocrs` model files used by the image-OCR tool.
     pub ocr_detection_model: String,
     pub ocr_recognition_model: String,
+    pub ig_id: String,
+    pub secret_ig: String,
+    pub ig_redirect_uri: String,
 }
 
 static CFG: OnceLock<Config> = OnceLock::new();
@@ -123,6 +126,15 @@ pub fn ocr_detection_model() -> &'static str {
 }
 pub fn ocr_recognition_model() -> &'static str {
     &cfg().ocr_recognition_model
+}
+pub fn ig_id() -> &'static str {
+    &cfg().ig_id
+}
+pub fn secret_ig() -> &'static str {
+    &cfg().secret_ig
+}
+pub fn ig_redirect_uri() -> &'static str {
+    &cfg().ig_redirect_uri
 }
 
 // ---- loading ----------------------------------------------------------------
@@ -253,6 +265,9 @@ pub fn init() {
             "OCR_RECOGNITION_MODEL",
             "models/text-recognition.rten",
         ),
+        ig_id: get_str(&env, "IG_ID", ""),
+        secret_ig: get_str(&env, "SECRET_IG", ""),
+        ig_redirect_uri: get_str(&env, "IG_REDIRECT_URI", ""),
     };
 
     let _ = CFG.set(config);

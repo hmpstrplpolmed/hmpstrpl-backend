@@ -8,6 +8,7 @@ mod server;
 mod spotify;
 mod support;
 mod utils;
+mod instagram;
 
 #[tokio::main]
 async fn main() {
@@ -28,6 +29,10 @@ async fn main() {
         std::process::exit(1);
     }
     log_info!("Database connected ({})", config::database_url());
+
+    if let Err(e) = instagram::init_db() {
+        log_warn!("Instagram table initialization warning: {}", e);
+    }
 
     if let Err(e) = database::discord::connect() {
         log_err!("Discord AI database connection failed: {}", e);
